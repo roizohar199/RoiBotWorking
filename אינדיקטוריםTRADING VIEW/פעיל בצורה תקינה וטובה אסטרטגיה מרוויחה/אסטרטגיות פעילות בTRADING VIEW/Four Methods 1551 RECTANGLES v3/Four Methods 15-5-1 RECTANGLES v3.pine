@@ -1,0 +1,696 @@
+//@version=6
+indicator("Roi | Four Methods 15/5/1 RECTANGLES v3", shorttitle="Roi 4M v3", overlay=true, behind_chart=false, max_bars_back=1500, max_boxes_count=300, max_labels_count=300)
+// STANDARD 1-minute candles only; signals on confirmed 1M closes.
+// HTF tuples use [1] + lookahead_on, with no historical backdating.
+// S1: confirmed 5M wedge breakout -> later 1M retest.
+// S2: confirmed 15M BOS zone -> 1M touch/MSS (same closed bar allowed) -> later retest.
+// S3: sweep -> later MSS; accept a qualifying FVG on the MSS bar or later -> later retest.
+// S4: sweep equal known 5M pivots in 15M premium/discount -> later 1M MSS/OB -> retest.
+// These are explicit operational rules, not verbatim video claims.
+// Historical rectangles are event markers, not orders or position state.
+// Live panel is armed only by a realtime signal, never by a reload or Replay.
+// Alerts supply unique IDs. An external bot must deduplicate and enforce expiry.
+// No orders, account access, stop loss or take profit are implemented.
+// Audit dates affect COUNTERS ONLY; they do not filter signals.
+// v3: bounded retest-touch memory, repeat sweeps after resolution, live gate diagnostics.
+// Same-bar OHLC cannot prove intrabar order: S2 touch+MSS is an explicit optional policy.
+// This remains a standalone visual indicator, NOT the Python bot optical protocol.
+
+string G1 = "01 | Methods"
+bool enable1 = input.bool(true, "S1 | Wedge breakout + retest", group = G1)
+bool enable2 = input.bool(true, "S2 | Supply / demand + 1M MSS + retest", group = G1)
+bool enable3 = input.bool(true, "S3 | Sweep + MSS + FVG retest", group = G1)
+bool enable4 = input.bool(true, "S4 | Premium / discount + EQ sweep + OB", group = G1)
+string biasMode = input.string("Context only", "15M structure filter", options = ["Context only", "Block opposite structure", "Require matching structure"], group = G1)
+
+string G2 = "02 | Structure"
+int pivot15 = input.int(2, "15M pivot left / right bars", minval = 1, maxval = 8, group = G2)
+int pivot5 = input.int(2, "5M pivot left / right bars", minval = 1, maxval = 8, group = G2)
+int pivot1 = input.int(2, "1M pivot left / right bars", minval = 1, maxval = 6, group = G2)
+int atrLength = input.int(14, "ATR length", minval = 5, maxval = 100, group = G2)
+int breakTicks = input.int(1, "Close / sweep buffer in ticks", minval = 0, maxval = 20, group = G2)
+int toleranceTicks = input.int(4, "Retest tolerance in ticks", minval = 0, maxval = 40, group = G2)
+float displacement = input.float(0.65, "S2 | 15M displacement body / ATR", minval = 0.1, maxval = 3.0, step = 0.05, group = G2)
+int obSearch = input.int(10, "Opposite-candle search bars", minval = 2, maxval = 30, group = G2)
+int contextMaxAge = input.int(32, "Maximum age of 15M range pivots (15M bars)", minval = 4, maxval = 200, group = G2)
+
+string G3 = "03 | Method details"
+int wedgeMaxBars = input.int(80, "S1 | Maximum wedge span in 5M bars", minval = 12, maxval = 200, group = G3)
+int wedgeLife = input.int(30, "S1 | Retest expiry in minutes", minval = 2, maxval = 120, group = G3)
+int zoneLife = input.int(120, "S2 | Zone expiry in minutes from creation", minval = 15, maxval = 720, group = G3)
+int confirmWindow = input.int(15, "S2 | Maximum 1M bars from touch to MSS", minval = 2, maxval = 60, group = G3)
+int entryWindow = input.int(10, "S2 | Maximum 1M bars from MSS to retest", minval = 1, maxval = 30, group = G3)
+int sweepWindow = input.int(15, "S3 / S4 | Sweep to MSS limit in 1M bars", minval=2, maxval=60, group=G3)
+float mssBodyATR = input.float(0.35, "S3 / S4 | 1M MSS body / ATR", minval=0.0, maxval=2.0, step=0.05, group=G3)
+int bosConfirmBars = input.int(3, "S2 | 15M bars allowed to confirm BOS strength", minval=0, maxval=8, group=G3)
+float fitATR = input.float(0.30, "S1 | Middle-pivot line fit tolerance / 5M ATR", minval=0.05, maxval=1.0, step=0.05, group=G3)
+string halfRule = input.string("Zone midpoint", "S4 | OB location in 15M half", options=["Zone midpoint", "Entire zone"], group=G3)
+float fvgMinATR = input.float(0.05, "S3 | Minimum FVG size / 1M ATR", minval = 0.0, maxval = 1.0, step = 0.01, group = G3)
+int fvgWindow = input.int(3, "S3 | Maximum 1M bars from MSS to FVG", minval = 1, maxval = 10, group = G3)
+int setupLife = input.int(30, "S3 / S4 | Retest expiry in minutes", minval = 5, maxval = 240, group = G3)
+float equalATR = input.float(0.15, "S4 | Equal highs / lows tolerance / 5M ATR", minval = 0.01, maxval = 1.0, step = 0.01, group = G3)
+int equalMaxAge = input.int(40, "S4 | Maximum age of equal pivots (5M bars)", minval = 5, maxval = 200, group = G3)
+
+int retestConfirmBars = input.int(2, "Retest: extra 1M bars allowed after touch", minval=0, maxval=5, group=G3)
+bool sameBarS2 = input.bool(true, "S2 | Allow touch + MSS on same confirmed candle", group=G3)
+bool mssBarFVG = input.bool(true, "S3 | Accept FVG already formed on MSS candle", group=G3)
+bool retrySweeps = input.bool(true, "S3 / S4 | Allow new sweep of same pivot after resolution", group=G3)
+int retryGap = input.int(3, "S3 / S4 | Minimum 1M bars between sweep attempts", minval=1, maxval=30, group=G3)
+
+string G4 = "04 | Display / alerts"
+bool showMarkers = input.bool(true, "Show historical signal rectangles", group = G4)
+bool showPanel = input.bool(true, "Show fixed live signal panel (top right)", group = G4)
+bool showContext = input.bool(false, "Plot confirmed 15M range / midpoint", group = G4)
+int keepMarkers = input.int(250, "Historical rectangles to keep", minval = 10, maxval = 250, group = G4)
+int rectangleWidth = input.int(2, "Rectangle width in bars", minval = 1, maxval = 5, group = G4)
+float rectangleHeight = input.float(0.22, "Rectangle height / 1M ATR", minval = 0.05, maxval = 1.0, step = 0.01, group = G4)
+int panelSeconds = input.int(15, "Live panel signal lifetime in seconds", minval = 3, maxval = 60, group = G4)
+bool jsonAlerts = input.bool(true, "Enable JSON alert() events", group = G4)
+
+color LONG_COLOR = color.rgb(0, 229, 255)
+color SHORT_COLOR = color.rgb(255, 152, 0)
+color IDLE_COLOR = color.rgb(48, 52, 60)
+float buffer = syminfo.mintick * breakTicks
+float tolerance = syminfo.mintick * toleranceTicks
+string standardTicker = ticker.standard(syminfo.tickerid)
+
+if barstate.isfirst and (not timeframe.isminutes or timeframe.multiplier != 1)
+    runtime.error("Use STANDARD 1-minute candles. This indicator calculates confirmed 15M / 5M / 1M data.")
+if barstate.isfirst and not chart.is_standard
+    runtime.error("Use standard candles. Heikin Ashi, Renko and other synthetic charts are not supported.")
+
+string GA = "05 | Audit window (counters only)"
+int auditFrom = input.time(timestamp("09 Nov 2026 00:00 +0200"), "Audit from", group=GA)
+int auditTo = input.time(timestamp("13 Nov 2026 00:00 +0200"), "Audit until (exclusive)", group=GA)
+bool showAudit = input.bool(true, "Show method diagnostics", group=GA)
+bool auditAll = input.bool(true, "Count all loaded bars (ignore audit dates)", group=GA)
+
+// Full range of the nearest opposite-colour candle strictly BEFORE this bar.
+f_opposite(bool bullish, int limit) =>
+    float top = na
+    float bottom = na
+    for i = 1 to obSearch
+        bool eligible = i <= limit and (bullish ? close[i] < open[i] : close[i] > open[i])
+        if eligible and na(top)
+            top := high[i]
+            bottom := low[i]
+    [top, bottom]
+
+// 15M source: confirmed structural range / bias and displacement-BOS zones.
+f_context15() =>
+    float a = ta.atr(atrLength)
+    float ph = ta.pivothigh(high, pivot15, pivot15)
+    float pl = ta.pivotlow(low, pivot15, pivot15)
+    var float sh = na
+    var float sl = na
+    var int shIndex = na
+    var int slIndex = na
+    var int brokenH = na
+    var int brokenL = na
+    var int bias = 0
+    var float demandTop = na
+    var float demandBottom = na
+    var int demandTime = na
+    var float supplyTop = na
+    var float supplyBottom = na
+    var int supplyTime = na
+    if not na(ph)
+        sh := ph
+        shIndex := bar_index - pivot15
+    if not na(pl)
+        sl := pl
+        slIndex := bar_index - pivot15
+    bool bosUp = not na(sh) and close > sh + buffer and (na(brokenH) or brokenH != shIndex)
+    bool bosDown = not na(sl) and close < sl - buffer and (na(brokenL) or brokenL != slIndex)
+    [dTop, dBottom] = f_opposite(true, obSearch)
+    [sTop, sBottom] = f_opposite(false, obSearch)
+    var int pendingH = na
+    var int pendingL = na
+    var int pendingHBar = na
+    var int pendingLBar = na
+    var float pendingHLevel = na
+    var float pendingLLevel = na
+    if bosUp and (na(pendingH) or pendingH != shIndex)
+        pendingH := shIndex
+        pendingHBar := bar_index
+        pendingHLevel := sh
+    if bosDown and (na(pendingL) or pendingL != slIndex)
+        pendingL := slIndex
+        pendingLBar := bar_index
+        pendingLLevel := sl
+    if bosUp
+        bias := 1
+    if bosDown
+        bias := -1
+    if not na(pendingH)
+        if bar_index - pendingHBar > bosConfirmBars or close < pendingHLevel - buffer
+            brokenH := pendingH
+            pendingH := na
+        else if close > pendingHLevel + buffer and close > open and close-open >= a*displacement and not na(dTop)
+            demandTop := dTop
+            demandBottom := dBottom
+            demandTime := time_close
+            brokenH := pendingH
+            pendingH := na
+    if not na(pendingL)
+        if bar_index - pendingLBar > bosConfirmBars or close > pendingLLevel + buffer
+            brokenL := pendingL
+            pendingL := na
+        else if close < pendingLLevel - buffer and close < open and open-close >= a*displacement and not na(sTop)
+            supplyTop := sTop
+            supplyBottom := sBottom
+            supplyTime := time_close
+            brokenL := pendingL
+            pendingL := na
+    bool ready = not na(sh) and not na(sl) and sh > sl and bar_index - shIndex <= contextMaxAge and bar_index - slIndex <= contextMaxAge
+    string gate = na(sh) or na(sl) ? "Wait confirmed 15M pivots" : not na(pendingH) or not na(pendingL) ? "BOS pending: wait displacement body" : "Wait new 15M BOS + displacement"
+    [time[1], sh[1], sl[1], bias[1], ready[1], demandTop[1], demandBottom[1], demandTime[1], supplyTop[1], supplyBottom[1], supplyTime[1], gate[1]]
+
+// 5M source: events, not labels backdated to old pivots.
+f_patterns5() =>
+    float a = ta.atr(atrLength)
+    float ph = ta.pivothigh(high, pivot5, pivot5)
+    float pl = ta.pivotlow(low, pivot5, pivot5)
+    var float h0 = na
+    var float h1 = na
+    var float h2 = na
+    var float l0 = na
+    var float l1 = na
+    var float l2 = na
+    var int hi0 = na
+    var int hi1 = na
+    var int hi2 = na
+    var int li0 = na
+    var int li1 = na
+    var int li2 = na
+    if not na(ph)
+        h2 := h1
+        h1 := h0
+        h0 := ph
+        hi2 := hi1
+        hi1 := hi0
+        hi0 := bar_index - pivot5
+    if not na(pl)
+        l2 := l1
+        l1 := l0
+        l0 := pl
+        li2 := li1
+        li1 := li0
+        li0 := bar_index - pivot5
+
+    // S1: three declining/rising highs AND lows, converging trendlines.
+    float hs = not na(h2) ? (h0 - h2) / (hi0 - hi2) : na
+    float ls = not na(l2) ? (l0 - l2) / (li0 - li2) : na
+    float upper = not na(hs) ? h0 + hs * (bar_index - hi0) : na
+    float lower = not na(ls) ? l0 + ls * (bar_index - li0) : na
+    bool fit = not na(hs) and not na(ls) and math.abs(h1 - (h2 + hs * (hi1 - hi2))) <= a * fitATR and math.abs(l1 - (l2 + ls * (li1 - li2))) <= a * fitATR
+    bool geometry = fit and not na(upper) and not na(lower) and upper > lower and hs < ls and bar_index - math.min(hi2, li2) <= wedgeMaxBars and math.max(hi0, li0) - math.min(hi2, li2) >= 6
+    bool falling = geometry and h0 < h1 and h1 < h2 and l0 < l1 and l1 < l2 and hs < 0 and ls < 0
+    bool rising = geometry and h0 > h1 and h1 > h2 and l0 > l1 and l1 > l2 and hs > 0 and ls > 0
+    var int usedWedgeLong = na
+    var int usedWedgeShort = na
+    int wedgeKey = math.max(hi0, li0)
+    bool wLong = falling and close > upper + buffer and close[1] <= upper - hs + buffer and (na(usedWedgeLong) or wedgeKey != usedWedgeLong)
+    bool wShort = rising and close < lower - buffer and close[1] >= lower - ls - buffer and (na(usedWedgeShort) or wedgeKey != usedWedgeShort)
+    if wLong
+        usedWedgeLong := wedgeKey
+    if wShort
+        usedWedgeShort := wedgeKey
+
+    bool eqH = not na(h1) and math.abs(h0-h1) <= a*equalATR and bar_index-hi1 <= equalMaxAge
+    bool eqL = not na(l1) and math.abs(l0-l1) <= a*equalATR and bar_index-li1 <= equalMaxAge
+    string gate = na(h2) or na(l2) ? "Need 3 highs + 3 lows on 5M" : not fit ? "Middle pivots outside line fit" : not geometry ? "Lines not converging / span invalid" : not falling and not rising ? "High/low sequence not a wedge" : "Wedge ready: wait confirmed 5M breakout"
+    [time[1], time_close[1], bar_index[1], wLong[1], wShort[1], upper[1], lower[1], hs[1], ls[1], h0[1], l0[1], hi0[1], li0[1], h1[1], l1[1], eqH[1], eqL[1], gate[1]]
+
+[t15, rangeHigh, rangeLow, bias15, rangeReady, demandTop, demandBottom, demandStamp, supplyTop, supplyBottom, supplyStamp, gate15] = request.security(syminfo.tickerid, "15", f_context15(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on)
+[t5, end5, index5, wedgeLong, wedgeShort, upper5, lower5, upperSlope5, lowerSlope5, high5, low5, highId5, lowId5, previousHigh5, previousLow5, equalHigh5, equalLow5, gate5] = request.security(syminfo.tickerid, "5", f_patterns5(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on)
+bool new5 = ta.change(t5) != 0
+bool new15 = ta.change(t15) != 0
+float midpoint15 = (rangeHigh+rangeLow)/2
+float atr1 = ta.atr(atrLength)
+float retestTolerance = math.max(tolerance, atr1*0.05)
+float ph1 = ta.pivothigh(high, pivot1, pivot1)
+float pl1 = ta.pivotlow(low, pivot1, pivot1)
+var float swingHigh1 = na
+var float swingLow1 = na
+bool inAudit = auditAll or (time_close >= auditFrom and time_close < auditTo)
+
+// Per-method statistics: born, touches/sweeps, MSS, entry-zone ready,
+// invalidated, expired, filtered, LONG, SHORT. Count only in audit window.
+var array<int> stats = array.new<int>(36, 0)
+var array<string> reasons = array.new<string>(4, "Waiting for context")
+var array<int> dayLongs = array.new<int>(14, 0)
+var array<int> dayShorts = array.new<int>(14, 0)
+f_count(int methodId, int metric) =>
+    if inAudit
+        int k=(methodId-1)*9+metric
+        array.set(stats,k,array.get(stats,k)+1)
+f_reason(int methodId, string reason) =>
+    array.set(reasons,methodId-1,reason)
+f_value(int methodId, int metric) =>
+    array.get(stats,(methodId-1)*9+metric)
+
+type Setup
+    int methodId
+    int direction
+    float top
+    float bottom
+    float invalidPrice
+    float trigger
+    float slope
+    int anchor5
+    int born
+    int expires
+    int stage
+    int stageBar
+    float frozenMid = na
+    bool active = true
+    int touchedBar = na
+    bool mssCounted = false
+var array<Setup> setups = array.new<Setup>()
+f_add(int methodId, int direction, float top, float bottom, float invalidPrice, float trigger, float slope, int anchor, int stamp, int life, int stage, float mid) =>
+    if not na(invalidPrice) and time >= stamp and time_close < stamp+life*60000
+        int count=0
+        int oldest=na
+        if array.size(setups)>0
+            for i=0 to array.size(setups)-1
+                Setup c=array.get(setups,i)
+                if c.active and c.methodId==methodId and c.direction==direction
+                    count+=1
+                    if na(oldest)
+                        oldest:=i
+        if count>=3 and not na(oldest)
+            Setup old=array.get(setups,oldest)
+            old.active:=false
+            f_count(methodId,6)
+        array.push(setups,Setup.new(methodId,direction,top,bottom,invalidPrice,trigger,slope,anchor,bar_index,stamp+life*60000,stage,bar_index,mid))
+        f_count(methodId,0)
+        f_reason(methodId,stage==1 ? "Sweep: wait 1M MSS" : "Wait zone retest")
+// Confirm a break from a level known BEFORE the current 1M candle.
+f_mss(int direction, float level, float pad, float o, float c) =>
+    not na(level) and (direction==1 ? c>level+pad and c>o : c<level-pad and c<o)
+f_recent_touch(int touchedAt, int currentBar, int extraBars) =>
+    not na(touchedAt) and currentBar-touchedAt>=0 and currentBar-touchedAt<=extraBars
+f_retry(bool samePivot, bool enabled, bool busy, int previousBar, int currentBar, int gap) =>
+    not busy and (not samePivot or (enabled and not na(previousBar) and currentBar-previousBar>=gap))
+f_busy(int methodId, int direction) =>
+    bool busy=false
+    if array.size(setups)>0
+        for i=0 to array.size(setups)-1
+            Setup c=array.get(setups,i)
+            if c.active and c.methodId==methodId and c.direction==direction and time_close<c.expires
+                busy:=true
+    busy
+f_stages(int methodId) =>
+    array<int> counts=array.new<int>(5,0)
+    int remaining=na
+    if array.size(setups)>0
+        for i=0 to array.size(setups)-1
+            Setup c=array.get(setups,i)
+            if c.active and c.methodId==methodId
+                array.set(counts,c.stage,array.get(counts,c.stage)+1)
+                int barsLeft=c.stage==1 ? (methodId==2 ? confirmWindow : sweepWindow)-(bar_index-c.stageBar) : c.stage==2 ? fvgWindow-(bar_index-c.stageBar) : c.stage==4 ? entryWindow-(bar_index-c.stageBar) : int(math.ceil((c.expires-time_close)/60000.0))
+                remaining:=na(remaining) ? barsLeft : math.min(remaining,barsLeft)
+    "Touch "+str.tostring(array.get(counts,0))+" | MSS "+str.tostring(array.get(counts,1))+" | FVG "+str.tostring(array.get(counts,2))+" | Retest "+str.tostring(array.get(counts,3)+array.get(counts,4))+(na(remaining) ? "" : " | min left "+str.tostring(math.max(0,remaining))+" bars")
+f_allowed(int direction) =>
+    biasMode=="Context only" or (biasMode=="Block opposite structure" ? bias15 != -direction : bias15==direction)
+f_names(int mask) =>
+    string result = ""
+    if mask % 2 == 1
+        result += "S1 Wedge"
+    if int(math.floor(mask / 2)) % 2 == 1
+        result += (str.length(result) > 0 ? " + " : "") + "S2 Supply/Demand"
+    if int(math.floor(mask / 4)) % 2 == 1
+        result += (str.length(result) > 0 ? " + " : "") + "S3 Sweep/MSS/FVG"
+    if int(math.floor(mask / 8)) % 2 == 1
+        result += (str.length(result) > 0 ? " + " : "") + "S4 Premium/Discount/OB"
+    result
+
+var int seenDemand=na
+var int seenSupply=na
+var int swept3Low=na
+var int swept3High=na
+var int swept4Low=na
+var int swept4High=na
+var int swept3LowBar=na
+var int swept3HighBar=na
+var int swept4LowBar=na
+var int swept4HighBar=na
+var array<string> gates=array.new<string>(4,"Waiting for closed 1M candle")
+var array<int> retries=array.new<int>(4,0)
+var array<int> conflicts=array.new<int>(4,0)
+var int auditBars=0
+var int auditFirst=na
+var int auditLast=na
+var int lastSignalTime=na
+var string lastDirection="NONE"
+var string lastMethods=""
+var int liveSignalTime=na
+var int liveDirection=0
+var string liveMethods=""
+var string liveId=""
+var array<box> markers=array.new<box>()
+var array<label> captions=array.new<label>()
+bool signalLong=false
+bool signalShort=false
+bool conflict=false
+int longMask=0
+int shortMask=0
+bool bullFVG=low>high[2] and low-high[2]>=atr1*fvgMinATR
+bool bearFVG=high<low[2] and low[2]-high>=atr1*fvgMinATR
+// Opposite candle for the 1M MSS OB; lookback is further bounded by the
+// sweep bar when evaluating each S4 setup below.
+
+if barstate.isconfirmed
+    float knownHigh=swingHigh1
+    float knownLow=swingLow1
+    if not na(ph1)
+        swingHigh1:=ph1
+    if not na(pl1)
+        swingLow1:=pl1
+    if inAudit
+        auditBars+=1
+        auditFirst:=na(auditFirst) ? time : auditFirst
+        auditLast:=time_close
+    array.set(gates,0,not enable1 ? "DISABLED" : gate5)
+    array.set(gates,1,not enable2 ? "DISABLED" : gate15)
+    array.set(gates,2,not enable3 ? "DISABLED" : na(low5) or na(high5) ? "Wait confirmed 5M swings" : na(knownHigh) or na(knownLow) ? "Wait confirmed 1M MSS levels" : "Wait sweep + reclaim of 5M swing")
+    array.set(gates,3,not enable4 ? "DISABLED" : not rangeReady ? "15M range missing / stale" : not equalLow5 and not equalHigh5 ? "Wait equal 5M highs / lows" : "Wait EQ sweep in correct 15M half + MSS level")
+    array<string> baseGates=array.copy(gates)
+    if new15 and enable2
+        if not na(demandStamp) and (na(seenDemand) or demandStamp!=seenDemand)
+            seenDemand:=demandStamp
+            f_add(2,1,demandTop,demandBottom,demandBottom,na,0.0,0,demandStamp,zoneLife,0,na)
+        if not na(supplyStamp) and (na(seenSupply) or supplyStamp!=seenSupply)
+            seenSupply:=supplyStamp
+            f_add(2,-1,supplyTop,supplyBottom,supplyTop,na,0.0,0,supplyStamp,zoneLife,0,na)
+    if new5 and enable1
+        if wedgeLong
+            f_add(1,1,upper5,upper5,upper5,na,upperSlope5,index5,end5,wedgeLife,3,na)
+        if wedgeShort
+            f_add(1,-1,lower5,lower5,lower5,na,lowerSlope5,index5,end5,wedgeLife,3,na)
+    // A 1M sweep must reclaim the known level on its closed candle.
+    if enable3
+        if not na(low5) and not na(knownHigh) and knownHigh>close+buffer and low<low5-buffer and close>low5 and f_retry(not na(swept3Low) and swept3Low==lowId5,retrySweeps,f_busy(3,1),swept3LowBar,bar_index,retryGap)
+            if not na(swept3Low) and swept3Low==lowId5 and inAudit
+                array.set(retries,2,array.get(retries,2)+1)
+            swept3Low:=lowId5
+            swept3LowBar:=bar_index
+            f_add(3,1,na,na,low,knownHigh,0.0,0,time,setupLife,1,na)
+            f_count(3,1)
+        if not na(high5) and not na(knownLow) and knownLow<close-buffer and high>high5+buffer and close<high5 and f_retry(not na(swept3High) and swept3High==highId5,retrySweeps,f_busy(3,-1),swept3HighBar,bar_index,retryGap)
+            if not na(swept3High) and swept3High==highId5 and inAudit
+                array.set(retries,2,array.get(retries,2)+1)
+            swept3High:=highId5
+            swept3HighBar:=bar_index
+            f_add(3,-1,na,na,high,knownLow,0.0,0,time,setupLife,1,na)
+            f_count(3,1)
+    if enable4 and rangeReady
+        float eqLo=math.min(low5,previousLow5)
+        float eqHi=math.max(high5,previousHigh5)
+        if equalLow5 and not na(knownHigh) and knownHigh>close+buffer and low<eqLo-buffer and close>math.max(low5,previousLow5) and low<midpoint15 and f_retry(not na(swept4Low) and swept4Low==lowId5,retrySweeps,f_busy(4,1),swept4LowBar,bar_index,retryGap)
+            if not na(swept4Low) and swept4Low==lowId5 and inAudit
+                array.set(retries,3,array.get(retries,3)+1)
+            swept4Low:=lowId5
+            swept4LowBar:=bar_index
+            f_add(4,1,na,na,low,knownHigh,0.0,0,time,setupLife,1,midpoint15)
+            f_count(4,1)
+        if equalHigh5 and not na(knownLow) and knownLow<close-buffer and high>eqHi+buffer and close<math.min(high5,previousHigh5) and high>midpoint15 and f_retry(not na(swept4High) and swept4High==highId5,retrySweeps,f_busy(4,-1),swept4HighBar,bar_index,retryGap)
+            if not na(swept4High) and swept4High==highId5 and inAudit
+                array.set(retries,3,array.get(retries,3)+1)
+            swept4High:=highId5
+            swept4HighBar:=bar_index
+            f_add(4,-1,na,na,high,knownLow,0.0,0,time,setupLife,1,midpoint15)
+            f_count(4,1)
+    if array.size(setups)>0
+        for i=0 to array.size(setups)-1
+            Setup c=array.get(setups,i)
+            if c.active
+                float progress5=index5-c.anchor5+1.0+(time-time("5"))/300000.0
+                float shift=c.methodId==1 ? c.slope*progress5 : 0.0
+                float top=c.top+shift
+                float bottom=c.bottom+shift
+                float fail=c.methodId==1 ? c.invalidPrice+shift : c.invalidPrice
+                bool invalid=c.direction==1 ? close<fail-buffer : close>fail+buffer
+                bool touched=not na(top) and low<=top+retestTolerance and high>=bottom-retestTolerance
+                bool hit=false
+                if invalid
+                    c.active:=false
+                    f_count(c.methodId,4)
+                    f_reason(c.methodId,"Invalidated by closed price")
+                else if time_close>=c.expires
+                    c.active:=false
+                    f_count(c.methodId,5)
+                    f_reason(c.methodId,"Setup expired")
+                else if c.stage==0
+                    if touched
+                        float trigger=c.direction==1 ? knownHigh : knownLow
+                        bool immediate=sameBarS2 and f_mss(c.direction,trigger,buffer,open,close) and (c.direction==1 ? trigger>open : trigger<open)
+                        bool ahead=not na(trigger) and (c.direction==1 ? trigger>close : trigger<close)
+                        if ahead or immediate
+                            c.trigger:=trigger
+                            c.stage:=immediate ? 4 : 1
+                            c.stageBar:=bar_index
+                            f_count(c.methodId,1)
+                            if immediate
+                                f_count(2,2)
+                            f_reason(c.methodId,(immediate ? "Touch + MSS confirmed: wait LATER retest" : "Touched: wait 1M MSS"))
+                        else
+                            f_reason(c.methodId,"Touch: no usable pre-existing MSS level")
+                else if c.stage==1
+                    int allowedBars=c.methodId==2 ? confirmWindow : sweepWindow
+                    if bar_index-c.stageBar>allowedBars
+                        c.active:=false
+                        f_count(c.methodId,5)
+                        f_reason(c.methodId,"MSS confirmation expired")
+                    else if bar_index>c.stageBar
+                        bool broken=f_mss(c.direction,c.trigger,buffer,open,close)
+                        bool bodyOK=c.methodId==2 or math.abs(close-open)>=atr1*mssBodyATR
+                        if not broken
+                            f_reason(c.methodId,"Wait directional close through frozen MSS level")
+                        else if not bodyOK
+                            f_reason(c.methodId,"MSS level crossed: candle body below ATR threshold")
+                        if broken and bodyOK
+                            if c.methodId==2
+                                f_count(2,2)
+                                c.stage:=4
+                                c.stageBar:=bar_index
+                                f_reason(2,"MSS: wait later level retest")
+                            else if c.methodId==3
+                                f_count(3,2)
+                                bool formed=mssBarFVG and bar_index-2>=c.born and (c.direction==1 ? bullFVG : bearFVG)
+                                c.stage:=formed ? 3 : 2
+                                c.stageBar:=bar_index
+                                if formed
+                                    c.top:=c.direction==1 ? low : low[2]
+                                    c.bottom:=c.direction==1 ? high[2] : high
+                                    c.invalidPrice:=c.direction==1 ? c.bottom : c.top
+                                    f_count(3,3)
+                                f_reason(3,(formed ? "MSS + FVG confirmed: wait LATER retest" : "MSS: wait 1M FVG"))
+                            else
+                                if not c.mssCounted
+                                    f_count(4,2)
+                                    c.mssCounted:=true
+                                [obTop,obBottom]=f_opposite(c.direction==1,bar_index-c.born)
+                                float location=halfRule=="Entire zone" ? (c.direction==1 ? obTop : obBottom) : (obTop+obBottom)/2
+                                bool halfOK=not na(location) and (c.direction==1 ? location<=c.frozenMid : location>=c.frozenMid)
+                                if halfOK
+                                    c.top:=obTop
+                                    c.bottom:=obBottom
+                                    c.invalidPrice:=c.direction==1 ? obBottom : obTop
+                                    c.stage:=3
+                                    c.stageBar:=bar_index
+                                    f_count(4,3)
+                                    f_reason(4,"1M OB: wait later retest")
+                                else
+                                    // Keep the attempt until its existing MSS deadline.
+                                    // Do not reset the timer or count MSS repeatedly.
+                                    f_reason(4,"MSS crossed; wait eligible OB in frozen 15M half")
+                else if c.stage==2
+                    if bar_index-c.stageBar>fvgWindow
+                        c.active:=false
+                        f_count(c.methodId,5)
+                        f_reason(c.methodId,"FVG confirmation expired")
+                    else if bar_index>c.stageBar and (c.direction==1 ? bullFVG : bearFVG)
+                        c.top:=c.direction==1 ? low : low[2]
+                        c.bottom:=c.direction==1 ? high[2] : high
+                        c.invalidPrice:=c.direction==1 ? c.bottom : c.top
+                        c.stage:=3
+                        c.stageBar:=bar_index
+                        f_count(3,3)
+                        f_reason(3,"1M FVG: wait later retest")
+                    else
+                        f_reason(3,"Wait FVG of minimum ATR size before deadline")
+                else if c.stage==3 and (c.methodId==1 or bar_index>c.stageBar)
+                    if touched
+                        c.touchedBar:=bar_index
+                        f_count(c.methodId,1)
+                    bool recent=f_recent_touch(c.touchedBar,bar_index,retestConfirmBars)
+                    bool rejection=f_mss(c.direction,(c.direction==1 ? top : bottom),buffer,open,close)
+                    hit:=recent and rejection
+                    f_reason(c.methodId,(recent ? "Retest touched: wait directional close" : "Wait zone retest (touch memory expired / absent)"))
+                else if c.stage==4
+                    if bar_index-c.stageBar>entryWindow
+                        c.active:=false
+                        f_count(2,5)
+                        f_reason(2,"MSS retest expired")
+                    else if bar_index>c.stageBar
+                        bool retest=low<=c.trigger+retestTolerance and high>=c.trigger-retestTolerance
+                        if retest
+                            c.touchedBar:=bar_index
+                        hit:=f_recent_touch(c.touchedBar,bar_index,retestConfirmBars) and f_mss(c.direction,c.trigger,buffer,open,close)
+                        f_reason(2,(f_recent_touch(c.touchedBar,bar_index,retestConfirmBars) ? "Level touched: wait directional close" : "Wait later MSS-level retest"))
+                if c.active
+                    string stageName=c.stage==0 ? "Wait zone touch" : c.stage==1 ? "Wait MSS / eligible OB" : c.stage==2 ? "Wait FVG" : c.stage==3 ? "Wait zone retest + close" : "Wait MSS-level retest + close"
+                    array.set(gates,c.methodId-1,stageName)
+                if hit
+                    c.active:=false
+                    if f_allowed(c.direction)
+                        int bit=c.methodId==1 ? 1 : c.methodId==2 ? 2 : c.methodId==3 ? 4 : 8
+                        if c.direction==1 and int(math.floor(longMask/bit))%2==0
+                            longMask+=bit
+                        if c.direction==-1 and int(math.floor(shortMask/bit))%2==0
+                            shortMask+=bit
+                    else
+                        f_count(c.methodId,6)
+                        f_reason(c.methodId,"Blocked by optional 15M bias")
+        int j=array.size(setups)-1
+        while j>=0
+            Setup resolved=array.get(setups,j)
+            if not resolved.active
+                array.remove(setups,j)
+            j-=1
+    // Do not show a stale active-stage gate after the last setup resolves.
+    for methodId=1 to 4
+        if not f_busy(methodId,1) and not f_busy(methodId,-1)
+            array.set(gates,methodId-1,array.get(baseGates,methodId-1))
+    conflict:=longMask>0 and shortMask>0
+    if conflict
+        for methodId=1 to 4
+            int bit=methodId==1 ? 1 : methodId==2 ? 2 : methodId==3 ? 4 : 8
+            if int(math.floor(longMask/bit))%2==1 or int(math.floor(shortMask/bit))%2==1
+                if inAudit
+                    array.set(conflicts,methodId-1,array.get(conflicts,methodId-1)+1)
+                f_reason(methodId,"CONFLICT: opposing methods on same candle; signal discarded")
+    signalLong:=longMask>0 and not conflict
+    signalShort:=shortMask>0 and not conflict
+    if signalLong or signalShort
+        int mask=signalLong ? longMask : shortMask
+        for methodId=1 to 4
+            int bit=methodId==1 ? 1 : methodId==2 ? 2 : methodId==3 ? 4 : 8
+            if int(math.floor(mask/bit))%2==1
+                f_count(methodId,signalLong ? 7 : 8)
+                f_reason(methodId,signalLong ? "LONG confirmed" : "SHORT confirmed")
+        if inAudit
+            int day=int(math.floor((time_close-auditFrom)/86400000))
+            if day>=0 and day<14
+                if signalLong
+                    array.set(dayLongs,day,array.get(dayLongs,day)+1)
+                else
+                    array.set(dayShorts,day,array.get(dayShorts,day)+1)
+    if signalLong or signalShort
+        int direction = signalLong ? 1 : -1
+        int mask = signalLong ? longMask : shortMask
+        string methods = f_names(mask)
+        string side = signalLong ? "LONG" : "SHORT"
+        color signalColor = signalLong ? LONG_COLOR : SHORT_COLOR
+        lastSignalTime := time_close
+        lastDirection := side
+        lastMethods := methods
+        if showMarkers
+            float height = math.max(atr1 * rectangleHeight, syminfo.mintick * 8)
+            float gap = math.max(atr1 * 0.35, syminfo.mintick * 6)
+            float top = signalLong ? low - gap : high + gap + height
+            float bottom = top - height
+            box b = box.new(left = bar_index, top = top, right = bar_index + rectangleWidth, bottom = bottom, border_color = signalColor, bgcolor = signalColor)
+            float captionY = signalLong ? bottom - height * 0.5 : top + height * 0.5
+            label caption = label.new(bar_index, captionY, side + " | " + methods, style = signalLong ? label.style_label_up : label.style_label_down, color = color.new(color.black, 100), textcolor = signalColor, size = size.small)
+            array.push(markers, b)
+            array.push(captions, caption)
+            if array.size(markers) > keepMarkers
+                box.delete(array.shift(markers))
+                label.delete(array.shift(captions))
+        string id = standardTicker + "|1|" + str.tostring(time_close) + "|" + side
+        if barstate.isrealtime
+            liveSignalTime := time_close
+            liveDirection := direction
+            liveMethods := methods
+            liveId := id
+        if jsonAlerts
+            string message = "{\"schema\":\"roi-four-methods-v3\",\"signal_id\":\"" + id + "\",\"symbol\":\"" + standardTicker + "\",\"timeframe\":\"1\",\"side\":\"" + side + "\",\"methods\":\"" + methods + "\",\"method_mask\":" + str.tostring(mask) + ",\"bar_close_ms\":" + str.tostring(time_close) + ",\"reference_close\":" + str.tostring(close, format.mintick) + ",\"confirmed\":true}"
+            alert(message, alert.freq_once_per_bar_close)
+
+// Numeric outputs can also be read by an integration: 1=LONG, -1=SHORT,
+// 0=no signal. Masks: S1=1, S2=2, S3=4, S4=8; combined values are sums.
+plot(signalLong ? 1 : signalShort ? -1 : 0, "BOT_SIGNAL", display = display.data_window)
+plot(signalLong ? longMask : signalShort ? shortMask : 0, "METHOD_MASK", display = display.data_window)
+plot(conflict ? 1 : 0, "SIGNAL_CONFLICT", display = display.data_window)
+plot(showContext and rangeReady ? rangeHigh : na, "15M confirmed range high", color = color.new(color.gray, 45), style = plot.style_stepline)
+plot(showContext and rangeReady ? rangeLow : na, "15M confirmed range low", color = color.new(color.gray, 45), style = plot.style_stepline)
+plot(showContext and rangeReady ? midpoint15 : na, "15M confirmed midpoint", color = color.new(color.white, 50), style = plot.style_stepline)
+alertcondition(signalLong, "LONG rectangle", "LONG confirmed | {{ticker}} | 1M | close {{close}}")
+alertcondition(signalShort, "SHORT rectangle", "SHORT confirmed | {{ticker}} | 1M | close {{close}}")
+
+plot(longMask,"LONG_MASK",display=display.data_window)
+plot(shortMask,"SHORT_MASK",display=display.data_window)
+plot(auditBars,"AUDIT_BARS",display=display.data_window)
+plot(f_value(1,7),"S1_LONG_COUNT",display=display.data_window)
+plot(f_value(1,8),"S1_SHORT_COUNT",display=display.data_window)
+plot(f_value(2,7),"S2_LONG_COUNT",display=display.data_window)
+plot(f_value(2,8),"S2_SHORT_COUNT",display=display.data_window)
+plot(f_value(3,7),"S3_LONG_COUNT",display=display.data_window)
+plot(f_value(3,8),"S3_SHORT_COUNT",display=display.data_window)
+plot(f_value(4,7),"S4_LONG_COUNT",display=display.data_window)
+plot(f_value(4,8),"S4_SHORT_COUNT",display=display.data_window)
+var table panel = table.new(position.top_right, 1, 7, bgcolor = color.rgb(20, 23, 29), frame_color = color.gray, frame_width = 1)
+if barstate.islast and showPanel
+    bool fresh = barstate.isrealtime and not na(liveSignalTime) and timenow >= liveSignalTime and timenow - liveSignalTime <= panelSeconds * 1000
+    string liveSide = fresh ? (liveDirection == 1 ? "LONG" : "SHORT") : "WAIT"
+    color panelColor = fresh ? (liveDirection == 1 ? LONG_COLOR : SHORT_COLOR) : IDLE_COLOR
+    string context = bias15 == 1 ? "15M structure: UP" : bias15 == -1 ? "15M structure: DOWN" : "15M structure: NEUTRAL"
+    string recentTime = na(lastSignalTime) ? "--" : str.format_time(lastSignalTime, "HH:mm:ss", "Asia/Jerusalem")
+    table.cell(panel, 0, 0, "ROI | 15 / 5 / 1 | CONFIRMED", text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 1, liveSide, bgcolor = panelColor, text_color = fresh ? color.black : color.white, text_size = size.large, width = 19, height = 6)
+    table.cell(panel, 0, 2, fresh ? liveMethods : "No fresh realtime signal", text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 3, context + (rangeReady ? " | range ready" : " | range not ready"), text_color = color.silver, text_size = size.small)
+    table.cell(panel, 0, 4, conflict ? "CONFLICT: no entry signal" : "Active setups: " + str.tostring(array.size(setups)), text_color = conflict ? color.yellow : color.silver, text_size = size.small)
+    table.cell(panel, 0, 5, "Last: " + lastDirection + " " + recentTime + " | " + lastMethods, text_color = color.silver, text_size = size.tiny)
+    table.cell(panel, 0, 6, fresh ? liveId : "Live colour expires on incoming price updates", text_color = color.silver, text_size = size.tiny)
+
+var table audit=table.new(position.bottom_left,10,12,bgcolor=color.rgb(20,23,29),frame_color=color.gray,frame_width=1)
+if barstate.islast and showAudit
+    table.cell(audit,0,0,"ROI 4M v3 AUDIT",text_color=color.white)
+    table.cell(audit,1,0,"Born",text_color=color.white)
+    table.cell(audit,2,0,"Touches/sweeps",text_color=color.white)
+    table.cell(audit,3,0,"MSS",text_color=color.white)
+    table.cell(audit,4,0,"Invalid/expired",text_color=color.white)
+    table.cell(audit,5,0,"L / S",text_color=color.white)
+    table.cell(audit,6,0,"Filtered",text_color=color.white)
+    table.cell(audit,7,0,"Last event / blocker",text_color=color.white)
+    table.cell(audit,8,0,"Active stages / time left",text_color=color.white)
+    table.cell(audit,9,0,"Current gate",text_color=color.white)
+    for m=1 to 4
+        table.cell(audit,0,m,"S"+str.tostring(m),text_color=color.white)
+        table.cell(audit,1,m,str.tostring(f_value(m,0)),text_color=color.white)
+        table.cell(audit,2,m,str.tostring(f_value(m,1)),text_color=color.white)
+        table.cell(audit,3,m,str.tostring(f_value(m,2)),text_color=color.white)
+        table.cell(audit,4,m,str.tostring(f_value(m,4))+" / "+str.tostring(f_value(m,5)),text_color=color.white)
+        table.cell(audit,5,m,str.tostring(f_value(m,7))+" / "+str.tostring(f_value(m,8)),text_color=color.white)
+        table.cell(audit,6,m,str.tostring(f_value(m,6)),text_color=color.white)
+        table.cell(audit,7,m,array.get(reasons,m-1),text_color=color.white,text_size=size.tiny)
+        table.cell(audit,8,m,f_stages(m),text_color=color.silver,text_size=size.tiny)
+        table.cell(audit,9,m,array.get(gates,m-1),text_color=color.yellow,text_size=size.tiny)
+    table.cell(audit,0,5,"Closed 1M bars",text_color=color.silver)
+    table.cell(audit,1,5,str.tostring(auditBars),text_color=color.white)
+    table.cell(audit,2,5,na(auditFirst) ? "--" : str.format_time(auditFirst,"dd/MM HH:mm","Asia/Jerusalem"),text_color=color.silver)
+    table.cell(audit,3,5,na(auditLast) ? "--" : str.format_time(auditLast,"dd/MM HH:mm","Asia/Jerusalem"),text_color=color.silver)
+    for d=0 to 3
+        table.cell(audit,0,6+d,str.format_time(auditFrom+d*86400000,"dd/MM","Asia/Jerusalem"),text_color=color.silver)
+        table.cell(audit,1,6+d,"L "+str.tostring(array.get(dayLongs,d)),text_color=LONG_COLOR)
+        table.cell(audit,2,6+d,"S "+str.tostring(array.get(dayShorts,d)),text_color=SHORT_COLOR)
+    table.cell(audit,0,11,auditAll ? "COUNTERS: all loaded bars" : "COUNTERS: selected dates only",text_color=color.yellow,text_size=size.tiny)
+    for m=1 to 4
+        table.cell(audit,m,11,"S"+str.tostring(m)+" retry "+str.tostring(array.get(retries,m-1))+" / conflicts "+str.tostring(array.get(conflicts,m-1)),text_color=color.silver,text_size=size.tiny)
+    table.cell(audit,5,11,"Day rows: first 4 audit dates only",text_color=color.silver,text_size=size.tiny)
+    table.cell(audit,0,10,"Signals, not trades",text_color=color.silver)
+    table.cell(audit,1,10,"No PnL model",text_color=color.silver)

@@ -1,0 +1,530 @@
+//@version=6
+strategy("Roi | 5M Break + 1M Retest & Rejection v1.1", shorttitle = "Roi BRR v1.1", overlay = true, behind_chart = false,
+     initial_capital = 50000, currency = currency.USD,
+     default_qty_type = strategy.fixed, default_qty_value = 1, pyramiding = 0,
+     commission_type = strategy.commission.cash_per_contract, commission_value = 2.5,
+     slippage = 1, calc_on_every_tick = true, calc_on_order_fills = false,
+     process_orders_on_close = false, use_bar_magnifier = false, margin_long = 1, margin_short = 1, max_labels_count = 500)
+
+// Research strategy. Use STANDARD 1-minute candles; one contract and one setup at a time.
+// LONG: confirmed 5M close above a known high -> 1M retest -> bullish rejection -> buy stop.
+// SHORT: confirmed 5M close below a known low -> 1M retest -> bearish rejection -> sell stop.
+// Auto pivots are a transparent proxy, NOT another indicator's proprietary Weak High/Low.
+// HTF data uses [1] + lookahead_on. Since this strategy calculates on 1M closes,
+// a 5M confirmation is processed at the close of the FIRST 1M bar in the next 5M period.
+// That first post-break bar may qualify as a retest; bars inside the break candle cannot.
+// Same-level retries require a NEW confirmed 5M close back on the original side
+// AFTER the previous attempt ends, then a later FRESH 5M break and a new retest.
+// Reset closes during an active setup, pending entry or position do not rearm it.
+// A pending stop order can fill on a wick AFTER rejection, without another candle close.
+// strategy.* orders belong to the Strategy Tester. The bot reads a separate BRR1 table.
+// Intrabar evaluation keeps that table's heartbeat fresh. Strategy decisions still run on closes.
+// Tester margin is 1% of notional as a simulation setting, not a broker margin quote.
+// Standard historical bar detail: no Premium Bar Magnifier / High detail required.
+
+string G_LEVEL = "1. Levels and direction"
+string G_SETUP = "2. Break and retest"
+string G_RISK = "3. Entry and risk"
+string G_VIEW = "4. Display and alerts"
+
+string levelMode = input.string("Auto 5M pivots", "Level source", options = ["Auto 5M pivots", "Manual levels"], group = G_LEVEL)
+bool allowLong = input.bool(true, "Enable LONG", group = G_LEVEL)
+bool allowShort = input.bool(true, "Enable SHORT", group = G_LEVEL)
+int pivotLeft = input.int(2, "5M pivot: left bars", minval = 1, maxval = 20, group = G_LEVEL)
+int pivotRight = input.int(2, "5M pivot: right confirmation bars", minval = 1, maxval = 20, group = G_LEVEL,
+     tooltip = "A pivot becomes available only after this many additional CLOSED 5M bars. It is never backdated.")
+float manualHigh = input.float(0.0, "Manual HIGH for LONG (0 = disabled)", minval = 0, step = 0.25, group = G_LEVEL)
+float manualLow = input.float(27590.0, "Manual LOW for SHORT (0 = disabled)", minval = 0, step = 0.25, group = G_LEVEL)
+int manualStart = input.time(timestamp("10 Nov 2026 17:10 +0000"), "Manual levels known from", group = G_LEVEL,
+     tooltip = "Set the moment these levels were known. Default: 10 Nov 2026, 19:10 Israel. Prevents testing today's manually selected level on older bars.")
+
+int breakTicks = input.int(1, "5M break buffer (ticks)", minval = 0, group = G_SETUP)
+float retestTolerance = input.float(2.0, "Retest zone +/- points", minval = 0, step = 0.25, group = G_SETUP)
+int rejectionTicks = input.int(1, "Rejection close beyond level (ticks)", minval = 0, group = G_SETUP)
+int maxSetupBars = input.int(20, "Maximum 1M bars after confirmation", minval = 1, maxval = 120, group = G_SETUP)
+int maxRetestBars = input.int(5, "Maximum 1M bars from first retest touch", minval = 1, maxval = 30, group = G_SETUP)
+bool allowSameLevelRetry = input.bool(true, "Allow same-level retry after 5M reset", group = G_SETUP,
+     tooltip = "After an attempt ends: SHORT needs a new CLOSED 5M candle above the low; LONG needs one below the high. Then a LATER fresh break, retest and rejection are required. Disable for one attempt per source level.")
+int resetTicks = input.int(0, "5M reset beyond original side (ticks)", minval = 0, group = G_SETUP)
+
+int entryTicks = input.int(1, "Entry beyond rejection candle (ticks)", minval = 1, group = G_RISK)
+int stopTicks = input.int(2, "Stop beyond retest extreme (ticks)", minval = 1, group = G_RISK)
+int pendingBars = input.int(3, "Pending entry valid for 1M bars", minval = 1, maxval = 30, group = G_RISK)
+float maxEntryDistance = input.float(10.0, "Maximum entry distance from broken level (points)", minval = 0.25, step = 0.25, group = G_RISK)
+float maxStopPoints = input.float(10.0, "Maximum structural stop (points)", minval = 0.25, step = 0.25, group = G_RISK)
+float maxRiskUSD = input.float(150.0, "Maximum estimated risk per trade (USD)", minval = 1, step = 10, group = G_RISK)
+float rewardR = input.float(2.0, "Target / structural risk (R)", minval = 0.25, step = 0.25, group = G_RISK)
+int riskSlippageTicks = input.int(1, "Risk estimate: slippage ticks PER fill", minval = 0, group = G_RISK,
+     tooltip = "Risk estimate adds two fills of slippage. Match this and the commission budget to Strategy Properties. Gaps can still exceed estimates.")
+float riskCommission = input.float(5.0, "Risk estimate: round-trip commission (USD)", minval = 0, step = 0.5, group = G_RISK)
+bool showLevels = input.bool(true, "Show reference levels", group = G_VIEW)
+bool showPanel = input.bool(false, "Show status panel", group = G_VIEW)
+string panelLocation = input.string("Top right", "Status panel position", options = ["Top right", "Top center", "Top left", "Middle right", "Middle center", "Middle left", "Bottom right", "Bottom center", "Bottom left"], group = G_VIEW)
+bool eventAlerts = input.bool(true, "Enable setup / ready alerts", group = G_VIEW,
+     tooltip = "For filled entries/exits use strategy order-fill alerts. READY only means a pending order was created.")
+
+if barstate.isfirst
+    if timeframe.in_seconds() != 60
+        runtime.error("Use this strategy on a STANDARD 1-minute chart.")
+    if not chart.is_standard
+        runtime.error("Use standard candles, not Heikin Ashi, Renko or other synthetic charts.")
+    if syminfo.currency != "USD"
+        runtime.error("This version estimates USD risk. Use a USD-quoted instrument such as NQ or MNQ.")
+    if levelMode == "Manual levels" and manualHigh > 0 and manualLow > 0 and manualHigh <= manualLow
+        runtime.error("Manual HIGH must be above manual LOW; use 0 to disable an unused level.")
+
+f_htf() =>
+    float pl = ta.pivotlow(low, pivotLeft, pivotRight)
+    float ph = ta.pivothigh(high, pivotLeft, pivotRight)
+    float lastLow = ta.valuewhen(not na(pl), pl, 0)
+    float lastHigh = ta.valuewhen(not na(ph), ph, 0)
+    int lowKey = ta.valuewhen(not na(pl), time[pivotRight], 0)
+    int highKey = ta.valuewhen(not na(ph), time[pivotRight], 0)
+    [close[1], close[2], time_close[1], lastLow[1], lastHigh[1], lowKey[1], highKey[1]]
+
+[close5, previousClose5, closedTime5, autoLow, autoHigh, autoLowKey, autoHighKey] = request.security(
+     syminfo.tickerid, "5", f_htf(), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+
+bool new5 = not na(closedTime5) and not na(closedTime5[1]) and closedTime5 != closedTime5[1]
+bool manual = levelMode == "Manual levels"
+bool manualKnown = time >= manualStart
+float sourceLow = manual ? (manualKnown and manualLow > 0 ? math.round_to_mintick(manualLow) : na) : autoLow
+float sourceHigh = manual ? (manualKnown and manualHigh > 0 ? math.round_to_mintick(manualHigh) : na) : autoHigh
+int sourceLowKey = manual ? manualStart : autoLowKey
+int sourceHighKey = manual ? manualStart : autoHighKey
+bool knownAtBreak = not manual or closedTime5 - 300000 >= manualStart
+float tick = syminfo.mintick
+float breakBuffer = breakTicks * tick
+float rejectionBuffer = rejectionTicks * tick
+float resetBuffer = resetTicks * tick
+string resetHint = allowSameLevelRetry ? "wait 5M reset or NEW level" : "wait NEW source level"
+
+// state: 0 idle, 1 confirmed break / waiting retest-rejection,
+//        2 pending entry, 3 open position. direction: +1 long, -1 short.
+var int state = 0
+var int direction = 0
+var int usedLowKey = na
+var int usedHighKey = na
+var bool lowRearmed = false
+var bool highRearmed = false
+var int lowAttemptEndTime = na
+var int highAttemptEndTime = na
+var int lowResetCloseTime = na
+var int highResetCloseTime = na
+var float frozenLevel = na
+var int breakBar = na
+var int breakCloseTime = na
+var int touchBar = na
+var float retestExtreme = na
+var int orderBar = na
+var float entryPrice = na
+var float stopPrice = na
+var float targetPrice = na
+var float estimatedRisk = na
+var string note = "Waiting for a fresh confirmed 5M break"
+
+bool breakEvent = false
+bool readyLong = false
+bool readyShort = false
+bool blockedEvent = false
+bool cancelEvent = false
+bool tradeEnded = strategy.closedtrades > nz(strategy.closedtrades[1], 0)
+bool brrWasPending = state == 2
+
+if barstate.isconfirmed
+    // Fill / close detection precedes pending-order cancellation. A completed round trip
+    // within one 1M candle is also detected, even when position_size returns to zero.
+    if tradeEnded
+        strategy.cancel("L")
+        strategy.cancel("S")
+        state := 0
+        note := "Trade closed; " + resetHint
+    else if strategy.position_size != 0
+        state := 3
+        note := strategy.position_size > 0 ? "LONG open" : "SHORT open"
+
+    // Rearm only while idle, using a reset candle whose CLOSE TIME is strictly
+    // later than the end of the prior attempt. Wicks and old 5M closes do not count.
+    if state == 0 and not tradeEnded and strategy.position_size == 0 and new5 and knownAtBreak
+        if allowSameLevelRetry
+            bool resetLow = not na(sourceLowKey) and not na(usedLowKey) and sourceLowKey == usedLowKey and not lowRearmed and not na(lowAttemptEndTime) and closedTime5 > lowAttemptEndTime and not na(sourceLow) and close5 > sourceLow + resetBuffer
+            bool resetHigh = not na(sourceHighKey) and not na(usedHighKey) and sourceHighKey == usedHighKey and not highRearmed and not na(highAttemptEndTime) and closedTime5 > highAttemptEndTime and not na(sourceHigh) and close5 < sourceHigh - resetBuffer
+            if resetLow
+                lowRearmed := true
+                lowResetCloseTime := closedTime5
+            if resetHigh
+                highRearmed := true
+                highResetCloseTime := closedTime5
+            if resetLow or resetHigh
+                note := "5M reset confirmed; waiting for a FRESH 5M break"
+
+        bool freshLow = not na(sourceLowKey) and (na(usedLowKey) or sourceLowKey != usedLowKey or (allowSameLevelRetry and lowRearmed and not na(lowResetCloseTime) and closedTime5 > lowResetCloseTime))
+        bool freshHigh = not na(sourceHighKey) and (na(usedHighKey) or sourceHighKey != usedHighKey or (allowSameLevelRetry and highRearmed and not na(highResetCloseTime) and closedTime5 > highResetCloseTime))
+        bool shortBreak = allowShort and freshLow and not na(sourceLow) and previousClose5 >= sourceLow - breakBuffer and close5 < sourceLow - breakBuffer
+        bool longBreak = allowLong and freshHigh and not na(sourceHigh) and previousClose5 <= sourceHigh + breakBuffer and close5 > sourceHigh + breakBuffer
+        if shortBreak or longBreak
+            direction := longBreak ? 1 : -1
+            frozenLevel := longBreak ? sourceHigh : sourceLow
+            if longBreak
+                usedHighKey := sourceHighKey
+                highRearmed := false
+                highResetCloseTime := na
+                highAttemptEndTime := na
+            else
+                usedLowKey := sourceLowKey
+                lowRearmed := false
+                lowResetCloseTime := na
+                lowAttemptEndTime := na
+            state := 1
+            breakBar := bar_index
+            breakCloseTime := closedTime5
+            touchBar := na
+            retestExtreme := na
+            entryPrice := na
+            stopPrice := na
+            targetPrice := na
+            estimatedRisk := na
+            note := "5M break confirmed; waiting for 1M retest"
+            breakEvent := true
+
+    if state == 1
+        bool timeout = bar_index - breakBar >= maxSetupBars
+        bool reclaimed = direction * (close - frozenLevel) < -retestTolerance
+        bool retestExpired = not na(touchBar) and bar_index - touchBar >= maxRetestBars
+        if timeout or reclaimed or retestExpired
+            state := 0
+            cancelEvent := true
+            note := (timeout ? "Setup expired; " : reclaimed ? "Level reclaimed; " : "Retest expired; ") + resetHint
+        else if time >= breakCloseTime
+            bool touchesZone = high >= frozenLevel - retestTolerance and low <= frozenLevel + retestTolerance
+            if na(touchBar) and touchesZone
+                touchBar := bar_index
+                retestExtreme := direction == 1 ? low : high
+            if not na(touchBar)
+                retestExtreme := direction == 1 ? math.min(retestExtreme, low) : math.max(retestExtreme, high)
+                note := "Retest touched; waiting for directional close beyond level"
+                bool rejection = direction * (close - open) > 0 and direction * (close - frozenLevel) > rejectionBuffer
+                if rejection
+                    entryPrice := math.round_to_mintick(direction == 1 ? high + entryTicks * tick : low - entryTicks * tick)
+                    stopPrice := math.round_to_mintick(retestExtreme - direction * stopTicks * tick)
+                    float riskPoints = direction * (entryPrice - stopPrice)
+                    float extension = direction * (entryPrice - frozenLevel)
+                    estimatedRisk := (riskPoints + 2 * riskSlippageTicks * tick) * syminfo.pointvalue + riskCommission
+                    bool validRisk = riskPoints > 0 and riskPoints <= maxStopPoints and estimatedRisk <= maxRiskUSD
+                    bool validDistance = extension <= maxEntryDistance
+                    if validRisk and validDistance
+                        targetPrice := math.round_to_mintick(entryPrice + direction * riskPoints * rewardR)
+                        orderBar := bar_index
+                        state := 2
+                        readyLong := direction == 1
+                        readyShort := direction == -1
+                        note := "READY: pending stop entry, NOT a filled trade"
+                        if direction == 1
+                            strategy.entry("L", strategy.long, qty = 1, stop = entryPrice, alert_message = "LONG entry filled")
+                        else
+                            strategy.entry("S", strategy.short, qty = 1, stop = entryPrice, alert_message = "SHORT entry filled")
+                    else
+                        state := 0
+                        blockedEvent := true
+                        note := (not validDistance ? "SKIPPED: entry too far; " : "SKIPPED: risk exceeds cap; ") + resetHint
+
+    if state == 2 and strategy.position_size == 0 and bar_index > orderBar
+        bool expired = bar_index - orderBar >= pendingBars
+        bool failedClose = direction * (close - frozenLevel) < -retestTolerance
+        bool stopTouched = direction == 1 ? low <= stopPrice : high >= stopPrice
+        if expired or failedClose or stopTouched
+            strategy.cancel("L")
+            strategy.cancel("S")
+            strategy.cancel("LX")
+            strategy.cancel("SX")
+            state := 0
+            cancelEvent := true
+            note := (expired ? "Pending entry expired; " : "Pending entry invalidated; ") + resetHint
+
+    // Keep direction until a later setup replaces it, so round trips completed
+    // inside one 1M candle also record the correct side's attempt-end timestamp.
+    if state == 0 and (tradeEnded or cancelEvent or blockedEvent)
+        if direction == 1
+            highAttemptEndTime := time_close
+        else if direction == -1
+            lowAttemptEndTime := time_close
+
+    // One alert per close: READY takes priority if the first post-break 1M bar
+    // already contains a valid retest/rejection. Do not suppress it with a SETUP alert.
+    if eventAlerts
+        if readyLong or readyShort
+            alert((direction == 1 ? "LONG" : "SHORT") + " READY | entry " + str.tostring(entryPrice, format.mintick) + " | SL " + str.tostring(stopPrice, format.mintick) + " | TP " + str.tostring(targetPrice, format.mintick) + " | est. risk USD " + str.tostring(estimatedRisk, "#.##"), alert.freq_once_per_bar_close)
+        else if breakEvent and state == 1
+            alert((direction == 1 ? "LONG" : "SHORT") + " SETUP: 5M break confirmed at level " + str.tostring(frozenLevel, format.mintick), alert.freq_once_per_bar_close)
+
+    // The protective bracket is submitted together with the pending entry, then kept
+    // fixed. It never tightens a structural stop to force a trade under the risk cap.
+    if state == 2 or state == 3
+        if direction == 1
+            strategy.exit("LX", from_entry = "L", stop = stopPrice, limit = targetPrice, alert_message = "LONG exit filled")
+        else
+            strategy.exit("SX", from_entry = "S", stop = stopPrice, limit = targetPrice, alert_message = "SHORT exit filled")
+
+bool active = state != 0
+plot(showLevels ? sourceLow : na, "Known 5M LOW / manual LOW", color = color.new(color.orange, 45), style = plot.style_stepline)
+plot(showLevels ? sourceHigh : na, "Known 5M HIGH / manual HIGH", color = color.new(color.aqua, 45), style = plot.style_stepline)
+plot(active ? frozenLevel : na, "Frozen broken level", color = color.yellow, linewidth = 2, style = plot.style_linebr)
+plot(state >= 2 ? entryPrice : na, "Planned entry", color = color.white, style = plot.style_linebr)
+plot(state >= 2 ? stopPrice : na, "Structural SL", color = color.red, linewidth = 2, style = plot.style_linebr)
+plot(state >= 2 ? targetPrice : na, "Fixed R target", color = color.lime, style = plot.style_linebr)
+bgcolor(state == 1 ? color.new(direction == 1 ? color.aqua : color.orange, 92) : na)
+bool brrLongBreak = breakEvent and direction == 1
+bool brrShortBreak = breakEvent and direction == -1
+bool brrLongSharedBar = brrLongBreak and (readyLong or cancelEvent)
+bool brrShortSharedBar = brrShortBreak and (readyShort or blockedEvent)
+
+plotshape(brrLongBreak and not brrLongSharedBar, title = "5M long break", style = shape.flag,
+     location = location.belowbar, color = color.aqua, size = size.small)
+plotshape(brrShortBreak and not brrShortSharedBar, title = "5M short break", style = shape.flag,
+     location = location.abovebar, color = color.orange, size = size.small)
+plotchar(readyLong, title = "LONG ready: pending", char = "⬆", location = location.belowbar, color = #25C9CF, size = size.large)
+plotchar(readyShort, title = "SHORT ready: pending", char = "⬇", location = location.abovebar, color = #FF8B38, size = size.large)
+plotshape(blockedEvent, title = "Setup skipped by risk/distance cap", style = shape.xcross, location = location.abovebar, color = color.gray, size = size.small)
+plotshape(cancelEvent, title = "Setup or order cancelled", style = shape.xcross, location = location.belowbar, color = color.yellow, size = size.small)
+
+// Keep the flag and caption outside the arrow or X even when the price scale changes.
+brrBreakLabel(bool below, string caption, int paddingLines, color captionColor, int fontSize) =>
+    // Figure spaces keep the transparent padding lines from being trimmed.
+    string padding = str.repeat(below ? " \n" : "\n ", paddingLines)
+    label.new(bar_index, na, below ? padding + caption : caption + padding,
+         yloc = below ? yloc.belowbar : yloc.abovebar, style = below ? label.style_label_up : label.style_label_down,
+         color = na, textcolor = captionColor, size = fontSize)
+
+if brrLongBreak
+    if brrLongSharedBar
+        brrBreakLabel(true, "⚑", 3, color.aqua, 20)
+    brrBreakLabel(true, "5M", brrLongSharedBar ? 4 : 1, color.blue, 20)
+if brrShortBreak
+    if brrShortSharedBar
+        brrBreakLabel(false, "⚑", 3, color.orange, 20)
+    brrBreakLabel(false, "5M", brrShortSharedBar ? 4 : 1, color.blue, 20)
+
+f_price(float value) =>
+    na(value) ? "-" : str.tostring(value, format.mintick)
+
+string panelPosition = switch panelLocation
+    "Top right" => position.top_right
+    "Top center" => position.top_center
+    "Top left" => position.top_left
+    "Middle right" => position.middle_right
+    "Middle center" => position.middle_center
+    "Middle left" => position.middle_left
+    "Bottom right" => position.bottom_right
+    "Bottom center" => position.bottom_center
+    => position.bottom_left
+
+var table panel = table.new(panelPosition, 2, 10, bgcolor = color.new(color.black, 15), frame_color = color.gray, frame_width = 1)
+if barstate.islast and showPanel
+    string phase = state == 0 ? "0/3 WAIT BREAK" : state == 1 ? (na(touchBar) ? "1/3 WAIT RETEST" : "2/3 WAIT REJECTION") : state == 2 ? "3/3 PENDING ENTRY" : "IN POSITION"
+    string side = state == 0 ? "-" : direction == 1 ? "LONG" : "SHORT"
+    table.cell(panel, 0, 0, "Roi BRR v1.1", text_color = color.white)
+    table.cell(panel, 1, 0, phase, text_color = state == 0 ? color.silver : direction == 1 ? color.aqua : color.orange)
+    table.cell(panel, 0, 1, "Source", text_color = color.white)
+    table.cell(panel, 1, 1, levelMode, text_color = color.white)
+    table.cell(panel, 0, 2, "HIGH / LOW", text_color = color.white)
+    table.cell(panel, 1, 2, f_price(sourceHigh) + " / " + f_price(sourceLow), text_color = color.white)
+    table.cell(panel, 0, 3, "Side / frozen level", text_color = color.white)
+    table.cell(panel, 1, 3, side + " / " + (active ? f_price(frozenLevel) : "-"), text_color = color.white)
+    table.cell(panel, 0, 4, "Entry / SL", text_color = color.white)
+    table.cell(panel, 1, 4, state >= 2 ? f_price(entryPrice) + " / " + f_price(stopPrice) : "-", text_color = color.white)
+    table.cell(panel, 0, 5, "Target", text_color = color.white)
+    table.cell(panel, 1, 5, state >= 2 ? f_price(targetPrice) : "-", text_color = color.lime)
+    table.cell(panel, 0, 6, "Est. risk / cap USD", text_color = color.white)
+    table.cell(panel, 1, 6, (na(estimatedRisk) ? "-" : str.tostring(estimatedRisk, "#.##")) + " / " + str.tostring(maxRiskUSD, "#.##"), text_color = blockedEvent ? color.red : color.white)
+    table.cell(panel, 0, 7, "Status", text_color = color.white)
+    table.cell(panel, 1, 7, note, text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 8, "Execution", text_color = color.white)
+    table.cell(panel, 1, 8, "1 contract | Stop entry", text_color = color.silver)
+    table.cell(panel, 0, 9, "Timing", text_color = color.white)
+    table.cell(panel, 1, 9, "5M confirmed; processed next 1M close", text_color = color.silver, text_size = size.small)
+
+// BRR1 keeps the stop-entry plan on a separate machine-readable table.
+bool brrShowLink = input.bool(true, "Show bot stop-order link", group = "Bot realtime link")
+float brrCellWidth = input.float(0.9, "Link cell width (% pane)", minval = 0.4, maxval = 2, step = 0.1, group = "Bot realtime link")
+float brrCellHeight = input.float(1.3, "Link cell height (% pane)", minval = 0.7, maxval = 3, step = 0.1, group = "Bot realtime link")
+string brrChartTicker = ticker.standard(syminfo.tickerid)
+string brrPrefix = "CME_MINI:" + syminfo.root
+int brrInstrument = syminfo.root == "NQ" ? 1 : syminfo.root == "MNQ" ? 2 : 0
+bool brrContinuous = brrInstrument != 0 and brrChartTicker == brrPrefix + "1!"
+string brrUnderlying = syminfo.current_contract
+string brrQualifiedUnderlying = na(brrUnderlying) or brrUnderlying == "" ? "" : str.contains(brrUnderlying, ":") ? brrUnderlying : syminfo.prefix + ":" + brrUnderlying
+string brrTicker = brrContinuous ? (brrQualifiedUnderlying == "" ? "" : ticker.standard(brrQualifiedUnderlying)) : brrChartTicker
+int brrPrefixLength = str.length(brrPrefix)
+bool brrDatedShape = str.startswith(brrTicker, brrPrefix) and str.length(brrTicker) == brrPrefixLength + 5
+string brrMonthLetter = brrDatedShape ? str.substring(brrTicker, brrPrefixLength, brrPrefixLength + 1) : ""
+int brrMonth = switch brrMonthLetter
+    "H" => 1
+    "M" => 2
+    "U" => 3
+    "Z" => 4
+    => 0
+int brrYear = brrDatedShape ? int(str.tonumber(str.substring(brrTicker, brrPrefixLength + 1))) : 0
+bool brrSymbolOK = brrInstrument != 0 and brrMonth != 0 and not na(brrYear) and brrYear >= 2000 and brrYear <= 2099 and
+     brrTicker == brrPrefix + brrMonthLetter + str.tostring(brrYear) and syminfo.mintick == 0.25
+
+// A continuous chart may be back-adjusted. Verify the dated contract's
+// confirmed break, chosen level, and every minute through rejection before
+// exporting absolute prices. The offset-free security here is same timeframe
+// and is consumed only when the chart bar has closed.
+[brrTime, brrTimeClose, brrOpen, brrHigh, brrLow, brrClose, brrTick] = if brrContinuous and brrSymbolOK
+    request.security(brrTicker, "1", [time, time_close, open, high, low, close, syminfo.mintick],
+         gaps = barmerge.gaps_on, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+else
+    [time, time_close, open, high, low, close, syminfo.mintick]
+
+[brrClose5, brrPreviousClose5, brrClosedTime5, brrAutoLow, brrAutoHigh, brrAutoLowKey, brrAutoHighKey] = if brrContinuous and brrSymbolOK
+    request.security(brrTicker, "5", f_htf(), gaps = barmerge.gaps_off,
+         lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true)
+else
+    [close5, previousClose5, closedTime5, autoLow, autoHigh, autoLowKey, autoHighKey]
+
+brrSamePrice(float chartPrice, float datedPrice) =>
+    not na(chartPrice) and not na(datedPrice) and math.round(chartPrice / tick) == math.round(datedPrice / tick)
+
+bool brrMinuteAligned = not brrContinuous or (brrTime == time and brrTimeClose == time_close and brrTick == tick and
+     brrSamePrice(open, brrOpen) and brrSamePrice(high, brrHigh) and brrSamePrice(low, brrLow) and brrSamePrice(close, brrClose))
+int brrBarsSinceMismatch = ta.barssince(not brrMinuteAligned)
+var bool brrBreakAligned = false
+if breakEvent
+    bool levelAligned = manual or (direction == 1 ? brrAutoHighKey == sourceHighKey and brrSamePrice(frozenLevel, brrAutoHigh) :
+         brrAutoLowKey == sourceLowKey and brrSamePrice(frozenLevel, brrAutoLow))
+    brrBreakAligned := not brrContinuous or (levelAligned and brrClosedTime5 == closedTime5 and
+         brrSamePrice(close5, brrClose5) and brrSamePrice(previousClose5, brrPreviousClose5))
+
+varip int brrEpoch = 0
+varip int brrReadyClose = 0
+varip int brrEmitted = 0
+varip int brrExpiry = 0
+varip int brrTriggerTicks = 0
+varip int brrStopTicks = 0
+varip int brrTargetTicks = 0
+varip int brrLastCanceled = 0
+varip int brrState = 0
+varip int brrSide = 0
+int brrHeartbeat = int(math.floor(timenow / 1000))
+
+if barstate.isrealtime and brrSymbolOK
+    if brrEpoch == 0
+        brrEpoch := brrHeartbeat
+    if barstate.isconfirmed
+        bool setupAligned = brrBreakAligned and (na(brrBarsSinceMismatch) or brrBarsSinceMismatch > bar_index - breakBar)
+        bool validBracket = direction * (entryPrice - stopPrice) > 0 and direction * (targetPrice - entryPrice) > 0
+        if (readyLong or readyShort) and setupAligned and validBracket
+            brrReadyClose := int(math.floor(time_close / 1000))
+            brrEmitted := brrHeartbeat
+            // Native GTD puts a wall-clock upper bound on the strategy's
+            // bar-count expiry during gaps. Confirmed invalidation can cancel earlier.
+            brrExpiry := brrReadyClose + 60 * pendingBars
+            brrTriggerTicks := int(math.round(entryPrice / tick))
+            brrStopTicks := int(math.round(stopPrice / tick))
+            brrTargetTicks := int(math.round(targetPrice / tick))
+            brrState := 1
+            brrSide := readyLong ? 1 : 2
+        else if brrWasPending and brrState == 1
+            if cancelEvent
+                brrState := 2
+                brrLastCanceled := brrReadyClose
+            else if state == 3 or tradeEnded
+                // This describes the Tester, never a broker fill.
+                brrState := 3
+
+brrPut(array<int> data, int offset, int value, int length) =>
+    int remaining = value
+    for index = 0 to length - 1
+        array.set(data, offset + length - 1 - index, remaining % 256)
+        remaining := int(math.floor(remaining / 256))
+
+string brrLinkPosition = showPanel and panelPosition == position.middle_right ? position.middle_left : position.middle_right
+// ROI minute composite surface. Each Pine source keeps its native 52-byte packet.
+// Source slots 0 LH, 1 OB v6.1, 2 BRR, 3 Q24L, 4 RYS1. Slot 5 is unused.
+// All sources must use identical geometry and only paint the perimeter, seam signature and their own slot.
+const int roiMuxColumns = 36
+const int roiMuxRows = 43
+const float roiMuxCellSize = 0.8
+
+roiMuxNew() =>
+    color transparent = color.new(color.black, 100)
+    color frame = color.rgb(230, 0, 230)
+    table panel = table.new(position.bottom_left, roiMuxColumns, roiMuxRows + 1,
+         bgcolor=transparent, frame_width=0, border_width=0)
+    // An uninitialized cell has a default size. Set every cell's geometry once.
+    for row = 0 to roiMuxRows - 1
+        for column = 0 to roiMuxColumns - 1
+            bool perimeter = column == 0 or column == roiMuxColumns - 1 or row == 0 or row == roiMuxRows - 1
+            table.cell(panel, column, row, "", width=roiMuxCellSize, height=roiMuxCellSize,
+                 bgcolor=perimeter ? frame : transparent)
+    // Clear the chart watermark without changing the dimensions of the optical grid.
+    for column = 0 to roiMuxColumns - 1
+        table.cell(panel, column, roiMuxRows, "", width=roiMuxCellSize, height=6, bgcolor=transparent)
+    // The centre seam signature identifies the combined frame independently of payloads.
+    table.cell_set_bgcolor(panel, 17, 1, color.rgb(90, 90, 90))
+    table.cell_set_bgcolor(panel, 18, 1, color.rgb(165, 165, 165))
+    table.cell_set_bgcolor(panel, 17, 2, color.rgb(165, 165, 165))
+    table.cell_set_bgcolor(panel, 18, 2, color.rgb(90, 90, 90))
+    panel
+
+roiMuxPaint(table panel, array<int> packet, int slot) =>
+    if array.size(packet) != 52 or slot < 0 or slot > 4
+        runtime.error("Invalid ROI minute composite slot or payload length")
+    int left = slot % 2 == 0 ? 1 : 19
+    int top = 1 + 14 * int(math.floor(slot / 2))
+    for row = 0 to 12
+        for column = 0 to 15
+            int cell = row * 16 + column
+            int byte = array.get(packet, int(math.floor(cell / 4)))
+            int pair = int(math.floor(byte / math.pow(4, 3 - cell % 4))) % 4
+            int gray = pair == 0 ? 12 : pair == 1 ? 90 : pair == 2 ? 165 : 245
+            table.cell_set_bgcolor(panel, left + column, top + row, color.rgb(gray, gray, gray))
+    true
+
+bool roiUseShared = input.bool(false, "Use shared minute panel", group="Bot realtime link")
+var table brrLink = roiUseShared ? roiMuxNew() : table.new(brrLinkPosition, 28, 18, bgcolor = color.black, frame_width = 0, border_width = 0)
+if barstate.islast and brrShowLink and brrSymbolOK
+    // 52 bytes, big endian, MSB first. Byte 7 holds lifecycle * 4 + side.
+    array<int> data = array.new_int(52, 0)
+    array.set(data, 0, 66)
+    array.set(data, 1, 82)
+    array.set(data, 2, 82)
+    array.set(data, 3, 49)
+    array.set(data, 4, barstate.isrealtime and chart.is_standard ? 3 : 0)
+    array.set(data, 5, 16 * brrInstrument + brrMonth)
+    array.set(data, 6, brrYear - 2000)
+    array.set(data, 7, 4 * brrState + brrSide)
+    brrPut(data, 8, brrHeartbeat, 4)
+    brrPut(data, 12, brrEpoch, 4)
+    brrPut(data, 16, brrReadyClose, 4)
+    brrPut(data, 20, brrEmitted, 4)
+    brrPut(data, 24, brrExpiry, 4)
+    brrPut(data, 28, brrTriggerTicks, 4)
+    brrPut(data, 32, brrStopTicks, 4)
+    brrPut(data, 36, brrTargetTicks, 4)
+    brrPut(data, 40, brrLastCanceled, 4)
+    brrPut(data, 44, int(timeframe.in_seconds()), 2)
+    int first = 0
+    int sum2 = 0
+    for word = 0 to 22
+        first := (first + array.get(data, word * 2) * 256 + array.get(data, word * 2 + 1)) % 65535
+        sum2 := (sum2 + first) % 65535
+    brrPut(data, 46, first, 2)
+    brrPut(data, 48, sum2, 2)
+    if roiUseShared
+        roiMuxPaint(brrLink, data, 2)
+    else
+        for row = 0 to 17
+            for column = 0 to 27
+                bool frameCell = row == 0 or row == 17 or column == 0 or column == 27
+                color cellColor = #E600E6
+                if not frameCell
+                    int bitIndex = (row - 1) * 26 + column - 1
+                    int byteValue = array.get(data, int(math.floor(bitIndex / 8)))
+                    int bitValue = int(math.floor(byteValue / math.pow(2, 7 - bitIndex % 8))) % 2
+                    cellColor := bitValue == 1 ? #F5F5F5 : #0C0C0C
+                table.cell(brrLink, column, row, "", width = brrCellWidth, height = brrCellHeight, bgcolor = cellColor)
+else if barstate.islast
+    table.clear(brrLink, 0, 0, roiUseShared ? roiMuxColumns - 1 : 27,
+                roiUseShared ? roiMuxRows - 1 : 17)

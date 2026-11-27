@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 from dataclasses import replace
 
 from position_guard import AccountView, PositionGate
@@ -51,9 +51,9 @@ class StartupResetTests(unittest.TestCase):
         self.locked = False
         return False
 
-    def snapshot(self):
+    def snapshot(self, elapsed=.15):
         self.assertTrue(self.locked, "Reset must hold the same single-instance lock as RUN")
-        self.now += .15
+        self.now += elapsed
         view = AccountView(self.now, "test", "Paper Trading", "flat", 1, 0,
                            True, True, "fixture", (10,20), (30,20), True,
                            entry_observed_at=self.now)
@@ -73,6 +73,44 @@ class StartupResetTests(unittest.TestCase):
         self.bot.pyautogui.click.assert_not_called()
         self.journal.record.assert_any_call("startup_position_reset", verified=True, simulated=False,
                                             account="test", broker="Paper Trading", phase="flat")
+
+    def test_fast_account_reads_wait_for_three_spaced_observations(self):
+        observations = []
+
+        def fast_snapshot():
+            view = self.snapshot(elapsed=.001)
+            observations.append(view.observed_at)
+            return view
+
+        def sleep(seconds):
+            self.assertTrue(self.locked)
+            self.now += seconds
+
+        self.monitor.fresh.side_effect = fast_snapshot
+        with patch("position_guard.time.sleep", side_effect=sleep):
+            self.bot.run(reset_on_start=True)
+
+        self.assertEqual(len(observations), 3)
+        self.assertTrue(all(later - earlier >= .10
+                            for earlier, later in zip(observations, observations[1:])))
+        self.assertEqual(json.loads(self.path.read_text())["phase"], "flat")
+        self.bot.pyautogui.click.assert_not_called()
+
+    def test_repeated_snapshot_cannot_reset_even_after_waiting(self):
+        before = self.path.read_bytes()
+        self.locked = True
+        repeated = self.snapshot()
+        self.locked = False
+        self.monitor.fresh.side_effect = None
+        self.monitor.fresh.return_value = repeated
+
+        with patch("position_guard.time.sleep"), self.assertRaisesRegex(
+                self.bot.StartupResetError, "flat observations not independent"):
+            self.bot.run(reset_on_start=True)
+
+        self.assertEqual(self.path.read_bytes(), before)
+        self.bot.pyautogui.click.assert_not_called()
+        self.bot.mss.MSS.assert_not_called()
 
     def test_test_reset_is_simulated_and_preserves_saved_pending_bytes(self):
         before = self.path.read_bytes()
@@ -132,3 +170,86 @@ class StartupResetTests(unittest.TestCase):
         gate.reset()
         self.assertEqual(gate.account, "test")
         self.assertEqual(gate.phase, "flat")
+
+    def test_cold_timeout_and_discovery_failure_retry_before_three_flat_reads(self):
+        reads = iter([
+            AccountView(100, reason="Fresh entry/account check timed out"),
+            AccountView(100, reason="Account read failed: RuntimeError: Accessibility binding unavailable"),
+        ])
+        self.monitor.fresh.side_effect = lambda: next(reads, None) or self.snapshot()
+        with patch("position_guard.time.sleep"):
+            self.bot.run(reset_on_start=True)
+        self.assertEqual(self.monitor.fresh.call_count, 5)
+        self.assertEqual(json.loads(self.path.read_text())["phase"], "flat")
+        self.bot.pyautogui.click.assert_not_called()
+
+    def test_fast_discovery_failures_use_time_budget_not_flat_attempt_limit(self):
+        def snapshot():
+            if self.monitor.fresh.call_count <= 45:
+                return AccountView(self.now, reason="Account read failed: browser starting")
+            return self.snapshot(elapsed=.001)
+
+        def sleep(seconds):
+            self.now += seconds
+
+        self.monitor.fresh.side_effect = snapshot
+        with patch("position_guard.time.monotonic", side_effect=lambda: self.now), \
+                patch("position_guard.time.sleep", side_effect=sleep):
+            self.bot.run(reset_on_start=True)
+
+        self.assertEqual(self.monitor.fresh.call_count, 48)
+        self.assertEqual(json.loads(self.path.read_text())["phase"], "flat")
+        self.bot.pyautogui.click.assert_not_called()
+
+    def test_missing_browser_reports_discovery_error_after_full_startup_budget(self):
+        before = self.path.read_bytes()
+        started = self.now
+        self.monitor.fresh.side_effect = None
+        self.monitor.fresh.return_value = AccountView(
+            self.now, reason="Account read failed: Expected exactly one bound Chrome window")
+
+        def sleep(seconds):
+            self.now += seconds
+
+        with patch("position_guard.time.monotonic", side_effect=lambda: self.now), \
+                patch("position_guard.time.sleep", side_effect=sleep), \
+                self.assertRaisesRegex(self.bot.StartupResetError, "bound Chrome window"):
+            self.bot.run(reset_on_start=True)
+
+        self.assertGreaterEqual(self.now - started, 20)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.bot.pyautogui.click.assert_not_called()
+
+    def test_transient_failure_restarts_three_independent_observations(self):
+        first = True
+        def snapshot():
+            nonlocal first
+            if self.monitor.fresh.call_count == 2 and first:
+                first = False
+                return AccountView(self.now, reason="Account read failed: transient")
+            return self.snapshot()
+        self.monitor.fresh.side_effect = snapshot
+        with patch("position_guard.time.sleep"):
+            self.bot.run(reset_on_start=True)
+        self.assertEqual(self.monitor.fresh.call_count, 5)
+
+    def test_persistent_discovery_failure_is_bounded_and_preserves_lock(self):
+        before = self.path.read_bytes()
+        self.monitor.fresh.side_effect = None
+        self.monitor.fresh.return_value = AccountView(100, reason="Account read failed: unavailable")
+        with patch("position_guard.time.monotonic", side_effect=[0, 21]), self.assertRaises(self.bot.StartupResetError):
+            self.bot.run(reset_on_start=True)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.monitor.fresh.call_count, 1)
+        self.bot.pyautogui.click.assert_not_called()
+
+    def test_open_position_after_cold_timeout_refuses_without_clearing_lock(self):
+        before = self.path.read_bytes()
+        self.changes = dict(position="open")
+        self.monitor.fresh.side_effect = lambda: (AccountView(100, reason="Fresh entry/account check timed out")
+                                                if self.monitor.fresh.call_count == 1 else self.snapshot())
+        with patch("position_guard.time.sleep"), self.assertRaises(self.bot.StartupResetError):
+            self.bot.run(reset_on_start=True)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.monitor.fresh.call_count, 2)
+        self.bot.pyautogui.click.assert_not_called()

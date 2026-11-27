@@ -1,0 +1,55 @@
+// Q24L Paper intent transport. Appended after the original order section.
+bool paperIntentEnabled = input.bool(false, "Expose local Paper intent", group="Paper research")
+bool paperTickerSupported = ticker.standard(syminfo.tickerid) == "CME_MINI:NQ1!"
+bool paperFrame = paperIntentEnabled and botChartSupported and paperTickerSupported and
+     barstate.isrealtime and barstate.isconfirmed
+var int paperEpoch = 0
+int paperHeartbeat = paperFrame ? int(math.floor(timenow / 1000)) : 0
+int paperBarClose = paperFrame ? int(time_close / 1000) : 0
+if paperFrame and paperEpoch == 0
+    paperEpoch := paperHeartbeat
+// The eligible bar must be the next contiguous RTH minute. A missing or
+// non-contiguous minute never creates a longer broker-side lifetime.
+int paperNextOpenMs = time(timeframe.period, "0930-1600:23456", "America/New_York", bars_back=-1)
+int paperNextCloseMs = time_close(timeframe.period, "0930-1600:23456", "America/New_York", bars_back=-1)
+int paperCutoff = paperFrame ? paperBarClose + (apexFlattenMinute - apexCloseMinute) * 60 : 0
+bool paperIntent = paperFrame and fwQOrder and paperNextOpenMs == time_close and
+     paperNextCloseMs == time_close + 60000 and paperNextCloseMs <= paperCutoff * 1000 and
+     contracts == 1 and tpTicks == 410 and slTicks == 80 and not na(entryCap)
+int paperSide = paperIntent ? (longSignal ? 1 : 2) : 0
+int paperExpiry = paperIntent ? int(paperNextCloseMs / 1000) : 0
+int paperPrice = paperIntent ? int(math.round(close / syminfo.mintick)) : 0
+int paperCap = paperIntent ? capDistanceTicks : 0
+int paperLimit = paperIntent ? int(math.round(entryCap / syminfo.mintick)) : 0
+int paperTarget = paperIntent ? tpTicks : 0
+int paperStop = paperIntent ? slTicks : 0
+int paperSchema = paperFrame ? 2401 : 0
+int paperSessionCutoff = paperIntent ? paperCutoff : 0
+
+int paperCheck = 0
+if paperFrame
+    array<int> paperWords = array.from(paperSchema, paperEpoch, paperHeartbeat, paperBarClose,
+         paperSide, paperExpiry, paperPrice, paperCap, paperLimit, paperTarget, paperStop, paperSessionCutoff)
+    string paperPacket = "Q24LPV1"
+    for paperWord in paperWords
+        paperCheck := (paperCheck * 131 + paperWord) % 2147483647
+        paperPacket += "|" + str.tostring(paperWord)
+    // Pine Logs is a persistent, atomic, visible fallback to the Data Window.
+    // The generic one-minute heartbeat is not a signal or quote.
+    log.info(paperPacket + "|" + str.tostring(paperCheck))
+    if fwQOrder and not paperIntent
+        log.warning("Q24L Paper intent suppressed: next contiguous RTH minute or bracket unverified")
+
+plot(paperFrame ? paperSchema : na, "Q24L Paper Schema", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperEpoch : na, "Q24L Paper Epoch", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperHeartbeat : na, "Q24L Paper Heartbeat", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperBarClose : na, "Q24L Paper Bar Close", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperSide : na, "Q24L Paper Side", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperExpiry : na, "Q24L Paper Expiry", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperPrice : na, "Q24L Paper Close Ticks", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperCap : na, "Q24L Paper Cap Ticks", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperLimit : na, "Q24L Paper Limit Ticks", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperTarget : na, "Q24L Paper TP Ticks", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperStop : na, "Q24L Paper SL Ticks", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperSessionCutoff : na, "Q24L Paper Cutoff", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperCheck : na, "Q24L Paper Checksum", format=format.price, precision=0, display=display.data_window)

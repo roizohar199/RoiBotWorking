@@ -1,0 +1,276 @@
+//@version=6
+strategy("Instant Breakout RSI & VWAP - 1s - Three Consecutive v1.4", shorttitle="IB3C v1.4", overlay=true, behind_chart=false, scale=scale.none, pyramiding=0, calc_on_every_tick=true, calc_on_order_fills=false, process_orders_on_close=false)
+
+// REQUIRED RULE (no switch can bypass this rule):
+// 1. Confirm a breakout on a CLOSED standard 1-second candle (the source).
+// 2. EXCLUDE that source candle from the count.
+// 3. BUY: three subsequent consecutive candles with close > open.
+//    SELL: three subsequent consecutive candles with close < open.
+// 4. An opposite candle or doji resets the count to zero.
+//    Count consecutive AVAILABLE chart candles; a missing second alone does NOT
+//    reset the count. Three 1s candles do not necessarily span three wall-clock seconds.
+// 5. An opposite confirmed breakout replaces the pending setup, even on candle 3.
+// 6. Draw ONE triangle on the third candle, ONLY when it has closed.
+//    The strategy order is created at that close; default fills are next tick.
+//    A later signal requires a new confirmed breakout.
+// 7. Freeze the source breakout level. A CLOSED candle at/across that level
+//    invalidates the setup: BUY requires close > level; SELL requires close < level.
+// 8. Expire the setup after the configured number of wall-clock seconds from
+//    source close. A same-side breakout during a valid wait cannot extend its life.
+// 9. Triangles and price plots force the main chart's price scale.
+
+const int WAIT_BARS = 3
+const string DISPLAY_TIMEZONE = "Asia/Jerusalem"
+int pivot_left = input.int(3, "Left Pivot Bars", minval=1)
+int pivot_right = input.int(3, "Right Pivot Bars", minval=1)
+float vol_multiplier = input.float(1.5, "Volume Surge Multiplier", minval=1.0)
+float mom_threshold = input.float(0.01, "Momentum Threshold", minval=0.0)
+float tp_multiplier = input.float(9.0, "Take-Profit ATR Multiplier", minval=0.5)
+float sl_multiplier = input.float(1.0, "Stop-Loss ATR Multiplier", minval=0.5)
+bool use_filters = input.bool(false, "Use Volume/Momentum Filters")
+int max_wait_seconds = input.int(15, "Maximum wait after breakout (seconds)", minval=3, maxval=300, group="Setup validity",
+     tooltip="Maximum elapsed time from the source candle CLOSE to the signal candle CLOSE. Exactly this age is allowed; older setups are cancelled. Three subsequent consecutive closed 1s candles remain mandatory.")
+bool show_levels = input.bool(true, "Show Support & Resistance", group="Visual")
+bool show_vwap = input.bool(false, "Show VWAP", group="Visual")
+bool show_signals = input.bool(true, "Show Confirmed Entry Triangles", group="Visual")
+bool show_status = input.bool(true, "Show Candle Count", group="Visual")
+color buy_signal_color = input.color(color.rgb(38, 198, 218), "BUY Signal Color", group="Visual")
+color sell_signal_color = input.color(color.rgb(255, 167, 38), "SELL Signal Color", group="Visual")
+
+if barstate.isfirst and (not chart.is_standard or not timeframe.isseconds or timeframe.multiplier != 1)
+    runtime.error("Use standard 1-second candles. Three closed candles in the same direction are mandatory.")
+
+// Original breakout, filter, and ATR calculations.
+float pivot_high = ta.pivothigh(high, pivot_left, pivot_right)
+float pivot_low = ta.pivotlow(low, pivot_left, pivot_right)
+var float last_high = na
+var float last_low = na
+if barstate.isconfirmed and not na(pivot_high)
+    last_high := pivot_high
+if barstate.isconfirmed and not na(pivot_low)
+    last_low := pivot_low
+
+float vol_sma = ta.sma(volume, 20)
+bool intra_mom_up = (close - open) / open > mom_threshold
+bool intra_mom_down = (close - open) / open < -mom_threshold
+bool volume_ok = volume > vol_sma * vol_multiplier
+float rsi = ta.rsi(close, 3)
+float vwap = ta.vwap(close)
+float atr = ta.atr(14)
+bool bullish_cross = ta.crossover(close, last_high)
+bool bearish_cross = ta.crossunder(close, last_low)
+bool bullish_breakout = bullish_cross and (not use_filters or (volume_ok and intra_mom_up and rsi > 50 and close > vwap))
+bool bearish_breakout = bearish_cross and (not use_filters or (volume_ok and intra_mom_down and rsi < 50 and close < vwap))
+int raw_side = barstate.isconfirmed ? (bullish_breakout ? 1 : bearish_breakout ? -1 : 0) : 0
+
+// No intrabar-persistent counters: update state only on the closing execution.
+var int pending_side = 0
+var int pending_origin = na
+var float pending_level = na
+var int pending_started_at = na
+var int completed_bars = 0
+var int delivered_origin = na
+var int last_signal_side = 0
+var int last_signal_time = na
+var float last_signal_level = na
+var string last_setup_event = "Waiting for a confirmed breakout"
+int entry_side = 0
+bool setup_cancelled = false
+
+bool bullish_candle = close > open
+bool bearish_candle = close < open
+// An independent final gate checks the actual last three candles as well as the
+// counter, preventing any signal with a mixed-color sequence.
+bool three_bullish = bullish_candle and bullish_candle[1] and bullish_candle[2]
+bool three_bearish = bearish_candle and bearish_candle[1] and bearish_candle[2]
+
+if barstate.isconfirmed
+    // Evaluate validity BEFORE processing a possible third matching candle.
+    // An opposite breakout below can still start a brand-new source on this bar.
+    if pending_side != 0 and bar_index > pending_origin
+        bool reclaimed_level = pending_side == 1 ? close <= pending_level : close >= pending_level
+        bool setup_expired = time_close - pending_started_at > max_wait_seconds * 1000
+        if reclaimed_level or setup_expired
+            last_setup_event := reclaimed_level ? "CANCELLED: source level reclaimed" : "EXPIRED: waiting for a NEW breakout"
+            setup_cancelled := true
+            pending_side := 0
+            pending_origin := na
+            pending_level := na
+            pending_started_at := na
+            completed_bars := 0
+
+    if pending_side == 0
+        completed_bars := 0
+
+    // A new/opposite source is candle zero. Never count it as candle one.
+    // A same-direction source during an existing wait does not restart it.
+    if raw_side != 0 and (pending_side == 0 or raw_side != pending_side)
+        pending_side := raw_side
+        pending_origin := bar_index
+        pending_level := raw_side == 1 ? last_high : last_low
+        pending_started_at := time_close
+        completed_bars := 0
+        last_setup_event := raw_side == 1 ? "NEW BUY source: waiting for 3 green closes" : "NEW SELL source: waiting for 3 red closes"
+    else if pending_side != 0 and bar_index > pending_origin
+        bool matching_candle = pending_side == 1 ? bullish_candle : bearish_candle
+        if matching_candle
+            completed_bars := completed_bars + 1
+        else
+            completed_bars := 0
+
+        bool correct_three = pending_side == 1 ? three_bullish : three_bearish
+        bool source_excluded = bar_index - pending_origin >= WAIT_BARS
+        bool still_beyond_source = pending_side == 1 ? close > pending_level : close < pending_level
+        bool source_in_time = time_close - pending_started_at <= max_wait_seconds * 1000
+        if completed_bars == WAIT_BARS and correct_three and source_excluded and still_beyond_source and source_in_time
+            entry_side := pending_side
+            delivered_origin := pending_origin
+            last_signal_side := entry_side
+            last_signal_time := time_close
+            last_signal_level := pending_level
+            last_setup_event := entry_side == 1 ? "BUY confirmed: 3 green closes + valid source" : "SELL confirmed: 3 red closes + valid source"
+            pending_side := 0
+            pending_origin := na
+            pending_level := na
+            pending_started_at := na
+
+// Triangles, alert() calls and strategy entry requests share the EXACT same gate.
+bool fresh_buy = barstate.isconfirmed and entry_side == 1
+bool fresh_sell = barstate.isconfirmed and entry_side == -1
+
+if fresh_buy
+    strategy.entry("Long", strategy.long, comment="BUY: 3 consecutive closed green 1s candles")
+    strategy.exit("Long Exit", "Long", limit=close + atr * tp_multiplier, stop=close - atr * sl_multiplier)
+    alert("BUY | " + syminfo.tickerid + " | 3 consecutive closed GREEN 1s candles after breakout | close=" + str.tostring(close, format.mintick), alert.freq_once_per_bar_close)
+else if fresh_sell
+    strategy.entry("Short", strategy.short, comment="SELL: 3 consecutive closed red 1s candles")
+    strategy.exit("Short Exit", "Short", limit=close - atr * tp_multiplier, stop=close + atr * sl_multiplier)
+    alert("SELL | " + syminfo.tickerid + " | 3 consecutive closed RED 1s candles after breakout | close=" + str.tostring(close, format.mintick), alert.freq_once_per_bar_close)
+
+plotshape(show_signals and fresh_buy, title="BUY: third consecutive closed green 1s candle", location=location.belowbar, style=shape.triangleup, color=buy_signal_color, size=size.small)
+plotshape(show_signals and fresh_sell, title="SELL: third consecutive closed red 1s candle", location=location.abovebar, style=shape.triangledown, color=sell_signal_color, size=size.small)
+plot(show_levels ? last_high : na, title="Resistance", color=color.lime, style=plot.style_linebr, linewidth=1)
+plot(show_levels ? last_low : na, title="Support", color=color.red, style=plot.style_linebr, linewidth=1)
+plot(show_vwap ? vwap : na, title="VWAP", color=color.purple, linewidth=2)
+plot(show_levels and pending_side != 0 ? pending_level : na, title="Frozen source breakout level", color=color.yellow, style=plot.style_linebr, linewidth=2)
+
+int visible_count = entry_side != 0 ? WAIT_BARS : pending_side != 0 ? completed_bars : 0
+plot(raw_side, "Closed source signal (+1 / -1)", display=display.data_window)
+plot(pending_side, "Pending direction (+1 / -1)", display=display.data_window)
+plot(visible_count, "Consecutive closed candles after source", display=display.data_window)
+plot(entry_side, "Confirmed entry (+1 / -1)", display=display.data_window)
+plot(pending_origin, "Pending source bar index", display=display.data_window)
+plot(delivered_origin, "Last delivered source bar index", display=display.data_window)
+plot(pending_level, "Pending frozen breakout level", display=display.data_window)
+plot(pending_side != 0 ? (time_close - pending_started_at) / 1000.0 : na, "Pending source age (seconds)", display=display.data_window)
+plot(last_signal_level, "Last confirmed entry source level", display=display.data_window)
+plot(setup_cancelled ? 1 : 0, "Setup cancelled this close (1=yes)", display=display.data_window)
+
+bool roiShow = input.bool(true, "Show bot realtime signal panel", group="Bot realtime link")
+float roiCellWidth = input.float(0.6, "Link cell width (% pane)", minval=0.4, maxval=2, step=0.1, group="Bot realtime link")
+float roiCellHeight = input.float(0.9, "Link cell height (% pane)", minval=0.7, maxval=3, step=0.1, group="Bot realtime link")
+string status_mode = input.string("Compact", "Status panel size", options=["Compact", "Full"], group="Visual",
+     tooltip="Compact shows the current setup and candle count. Hover for details, or use Show Candle Count to hide the panel.")
+bool compact_status = status_mode == "Compact"
+var table status = table.new(position.bottom_center, compact_status ? 1 : 2, compact_status ? 1 : 5,
+     bgcolor=color.new(color.black, compact_status ? 45 : 15))
+if barstate.islast
+    if show_status
+        string state_text = fresh_buy ? "BUY CONFIRMED" : fresh_sell ? "SELL CONFIRMED" : pending_side == 1 ? "WAIT BUY" : pending_side == -1 ? "WAIT SELL" : "WAIT BREAKOUT"
+        string last_signal_text = last_signal_side == 0 ? "NONE" : (last_signal_side == 1 ? "BUY " : "SELL ") + str.format_time(last_signal_time, "yyyy-MM-dd HH:mm:ss", DISPLAY_TIMEZONE)
+        string pending_text = pending_side == 0 ? "-" : str.tostring(pending_level, format.mintick) + " | " + str.tostring((time_close - pending_started_at) / 1000.0, "#") + " / " + str.tostring(max_wait_seconds) + "s"
+        string count_text = str.tostring(visible_count) + "/" + str.tostring(WAIT_BARS)
+        if compact_status
+            string details = "Last signal (" + DISPLAY_TIMEZONE + "): " + last_signal_text +
+                 "\nFrozen level / source age: " + pending_text + "\nLast setup event: " + last_setup_event
+            table.cell(status, 0, 0, "IB3C · " + state_text + " · " + count_text,
+                 text_color=color.white, text_size=size.tiny, tooltip=details)
+        else
+            table.cell(status, 0, 0, "3 CONSECUTIVE 1S", text_color=color.silver)
+            table.cell(status, 1, 0, state_text, text_color=color.white)
+            table.cell(status, 0, 1, "Closed in direction", text_color=color.silver)
+            table.cell(status, 1, 1, count_text, text_color=color.white)
+            table.cell(status, 0, 2, "Last close (" + DISPLAY_TIMEZONE + ")", text_color=color.silver)
+            table.cell(status, 1, 2, last_signal_text, text_color=color.white)
+            table.cell(status, 0, 3, "Frozen level / source age", text_color=color.silver)
+            table.cell(status, 1, 3, pending_text, text_color=color.yellow)
+            table.cell(status, 0, 4, "Last setup event", text_color=color.silver)
+            table.cell(status, 1, 4, last_setup_event, text_color=color.white)
+    else
+        table.clear(status, 0, 0, compact_status ? 0 : 1, compact_status ? 0 : 4)
+
+// BEGIN ROI LIVE PANEL V1 -- optical transport only; no strategy rule changes.
+// 52 bytes, big endian, MSB-first: RBT1/profile/flags/interval/symbol/
+// heartbeat/signal close/emitted/direction/realtime epoch/Fletcher32/reserved.
+// A fixed table remains visible when chart bars are panned or zoomed.
+// Never derive this packet from chart.left/right_visible_bar_time.
+const string roiAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_!:.-/"
+varip int roiEpoch = 0
+varip int roiClose = 0
+varip int roiEmitted = 0
+varip int roiDirection = 0
+
+roiPut(array<int> data, int offset, int number, int count) =>
+    int remaining = number
+    for step = 0 to count - 1
+        array.set(data, offset + count - 1 - step, remaining % 256)
+        remaining := int(math.floor(remaining / 256))
+
+if barstate.isrealtime
+    if roiEpoch == 0
+        roiEpoch := int(math.floor(timenow / 1000))
+    // The adapter below uses EXACTLY the existing confirmed signal booleans.
+    if fresh_buy or fresh_sell
+        roiClose := int(math.floor(time_close / 1000))
+        roiEmitted := int(math.floor(timenow / 1000))
+        roiDirection := fresh_buy ? 1 : 2
+
+var table roiLink = table.new(position.bottom_left, 28, 18, bgcolor=color.black,
+     frame_width=0, border_width=0, force_overlay=false)
+// Repaint on every realtime execution: Pine rolls table drawings back between
+// ticks. A varip redraw throttle would survive rollback while the table would not.
+if barstate.islast and roiShow
+    array<int> roiBytes = array.new_int(52, 0)
+    array.set(roiBytes, 0, 82)
+    array.set(roiBytes, 1, 66)
+    array.set(roiBytes, 2, 84)
+    array.set(roiBytes, 3, 49)
+    array.set(roiBytes, 4, 1)
+    // tickerid can be an extended JSON identifier (session/adjustment data).
+    // Transport the canonical exchange:symbol while retaining chart.is_standard.
+    string roiTicker = ticker.standard(syminfo.tickerid)
+    bool roiSymbolOK = str.length(roiTicker) >= 1 and str.length(roiTicker) <= 20
+    array.set(roiBytes, 8, str.length(roiTicker))
+    for index = 0 to math.min(19, str.length(roiTicker) - 1)
+        int letter = str.pos(roiAlphabet, str.substring(roiTicker, index, index + 1))
+        if na(letter)
+            roiSymbolOK := false
+        else
+            array.set(roiBytes, 9 + index, letter + 1)
+    array.set(roiBytes, 5, barstate.isrealtime and chart.is_standard and roiSymbolOK ? 3 : 0)
+    roiPut(roiBytes, 6, int(timeframe.in_seconds()), 2)
+    roiPut(roiBytes, 29, int(math.floor(timenow / 1000)), 4)
+    roiPut(roiBytes, 33, roiClose, 4)
+    roiPut(roiBytes, 37, roiEmitted, 4)
+    array.set(roiBytes, 41, roiDirection)
+    roiPut(roiBytes, 42, roiEpoch, 4)
+    int roiSum1 = 0
+    int roiSum2 = 0
+    for word = 0 to 22
+        roiSum1 := (roiSum1 + array.get(roiBytes, word * 2) * 256 + array.get(roiBytes, word * 2 + 1)) % 65535
+        roiSum2 := (roiSum2 + roiSum1) % 65535
+    roiPut(roiBytes, 46, roiSum1, 2)
+    roiPut(roiBytes, 48, roiSum2, 2)
+    for row = 0 to 17
+        for column = 0 to 27
+            bool frameCell = row == 0 or row == 17 or column == 0 or column == 27
+            color roiColor = color.rgb(230, 0, 230)
+            if not frameCell
+                int bitIndex = (row - 1) * 26 + column - 1
+                int byteValue = array.get(roiBytes, int(math.floor(bitIndex / 8)))
+                int bitValue = int(math.floor(byteValue / math.pow(2, 7 - bitIndex % 8))) % 2
+                roiColor := bitValue == 1 ? color.rgb(245, 245, 245) : color.rgb(12, 12, 12)
+            table.cell(roiLink, column, row, "", width=roiCellWidth, height=roiCellHeight, bgcolor=roiColor)
+if barstate.islast and not roiShow
+    table.clear(roiLink, 0, 0, 27, 17)
+// END ROI LIVE PANEL V1

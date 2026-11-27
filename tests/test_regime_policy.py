@@ -60,7 +60,8 @@ class RegimePolicyTests(unittest.TestCase):
             self.assertEqual(len(paths), 2)
             for index, path in enumerate(paths):
                 source = path.read_text(encoding="utf-8")
-                self.assertEqual(source, (ROOT / "אינדיקטוריםTRADING VIEW" / path.name).read_text(encoding="utf-8"))
+                self.assertEqual(source, (ROOT / "אינדיקטוריםTRADING VIEW" / "אסטרטגיות" /
+                                          path.name).read_text(encoding="utf-8"))
                 self.assertNotIn("__", source)
                 self.assertIn(f"const bool REVERSED = {'true' if index else 'false'}", source)
                 self.assertEqual(source.count("profit=tp_ticks, loss=sl_ticks"), 2)

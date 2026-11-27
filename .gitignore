@@ -1,5 +1,8 @@
 # Local account configuration and runtime reservations
 /nq_bot_config.json
+/nq_bot_config.ob-circles.json
+/nq_bot_config.q24l-paper.json
+/nq_bot_config.mnq-research.json
 /nq_bot_position_state.json
 /nq_bot_single_instance.lock
 
@@ -7,15 +10,26 @@
 /nq_bot_logs/
 /nq_bot_diagnostics/
 /analysis/
+/outputs/
 /כיול האוטומציה/
+/position_check.txt
+/BOT_RUN_COMMANDS.md
+/OB_STRATEGY_AUDIT.md
+/פקודת הפעלה בוט מחשב*
+/tests/fixtures/*.npz
 *.bak
 *.tmp
 *.log
+*.jsonl
+*.csv
+*.docx
+*.odt
 
 # Python environments and caches
 __pycache__/
 *.py[cod]
 .venv/
+.venv312/
 venv/
 .pytest_cache/
 .mypy_cache/

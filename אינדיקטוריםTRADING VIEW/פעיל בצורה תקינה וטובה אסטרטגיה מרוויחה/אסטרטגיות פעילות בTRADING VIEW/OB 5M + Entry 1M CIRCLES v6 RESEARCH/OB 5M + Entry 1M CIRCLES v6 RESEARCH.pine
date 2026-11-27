@@ -1,0 +1,1175 @@
+//@version=6
+indicator("Roi | OB 5M + Entry 1M CIRCLES v6.1 RESEARCH", shorttitle = "OB5M1M v6.1", overlay = true, behind_chart = false,
+     max_bars_back = 1000, max_boxes_count = 100, max_labels_count = 100)
+
+// v6.1: bounded retest memory; optional filter failures use the existing retry budget.
+// Source records distinguish evaluation, an active attempt, and terminal resolution.
+// A new context can recheck a rejected import; it cannot extend the first deadline,
+// bypass the retry budget, revive a stop-breached/expired OB, or repeat a confirmed source.
+// First-opposite-candle OB selection and confirmed 5M structure are unchanged.
+// v6 RESEARCH: STANDARD 1-MINUTE chart; closed 5M structure internally.
+// Structural reference pivots still require the selected right-side bars.
+// The leg origin is the extreme of CLOSED pre-BOS candles after the broken
+// reference pivot, limited to maxLeg bars. It needs no second pivot confirmation.
+// OB = first opposite candle at/before that origin within the search window.
+// Every candle after its source through BOS must respect the OB stop.
+// Failed 5M formation: reset close then a fresh crossing, as in v5.2.
+// One successful formation per reference, one visible signal per source OB.
+// Early touches/path failures/target exhaustion may reset an ATTEMPT, not its OB.
+// A retry requires departure outside the OB, then a NEW confirmed 1M pivot
+// whose occurrence is strictly after the failed attempt's CLOSE, then a sweep.
+// No deadline extension on retry. Stop breach always invalidates the OB.
+// Confirmed 5M requests use [1] + lookahead_on. Process at the next 1M close.
+// Circles appear only on confirmed 1M closes. Same-bar path is an OHLC inference,
+// not tick-order verification. This is an indicator, NOT a broker strategy.
+// No broker position/fill read, no execution, no performance or profit claim.
+// Orange/cyan remain reserved for entry circles. Bot optical link is OFF by
+// default in this research version; enable only after separate bot validation.
+// Derived from the supplied v5.2; the origin and retry definitions are changed.
+
+bool enableShort = input.bool(true, "Enable SHORT (video direction)", group = "Signals")
+bool enableLong = input.bool(true, "Enable LONG (mirrored extension)", group = "Signals")
+string structureProfile = input.string("Standard (5)", "5M structure profile", options = ["Standard (5)", "Fast test (3)", "Custom"], group = "Structure",
+     tooltip = "Standard: pivot confirmed after 5 additional 5M candles (25 minutes). Fast test: 3 candles (15 minutes). Compare results; faster confirmation is not a profitability claim.")
+int customMajorLen = input.int(5, "Custom 5M pivot: bars each side", minval = 2, maxval = 30, group = "Structure",
+     tooltip = "Used only when 5M structure profile = Custom.")
+int majorLen = structureProfile == "Fast test (3)" ? 3 : structureProfile == "Standard (5)" ? 5 : customMajorLen
+int minorLen = input.int(1, "1M inducement pivot: bars each side", minval = 1, maxval = 10, group = "Structure")
+int obSearch = input.int(10, "5M OB candle search before leg origin", minval = 1, maxval = 50, group = "Structure")
+int maxLeg = input.int(100, "Closed 5M bars searched after broken pivot", minval = 5, maxval = 300, group = "Structure")
+int maxWait = input.int(100, "Setup lifetime after import (1M bars)", minval = 5, maxval = 500, group = "Structure")
+int sweepTicks = input.int(1, "Sweep distance beyond inducement (ticks)", minval = 1, group = "Confirmation")
+int stopTicks = input.int(1, "Stop buffer beyond OB (ticks)", minval = 1, group = "Confirmation")
+bool capStop = input.bool(false, "Enable maximum signal-to-stop distance", group = "Optional filters")
+float maxStop = input.float(10, "Maximum signal-to-stop distance (points)", minval = 0.25, step = 0.25, group = "Optional filters")
+float minRR = input.float(0, "Minimum reward/risk (0 = disabled)", minval = 0, step = 0.1, group = "Optional filters")
+bool allowRetry = input.bool(true, "Allow fresh attempt in a still-valid OB", group = "Confirmation")
+int maxRetries = input.int(2, "Maximum retries per OB", minval = 0, maxval = 5, group = "Confirmation")
+int retestConfirmBars = input.int(2, "Extra confirmed 1M bars after OB touch (0 = same candle)", minval = 0, maxval = 5, group = "Confirmation")
+bool allowSameBar = input.bool(true, "Allow supported same-bar sweep + retest", group = "Confirmation")
+int maxCandidates = input.int(8, "Maximum active OBs per side", minval = 1, maxval = 20, group = "Structure")
+bool showDiagnostics = input.bool(false, "Expand rejection counters", group = "Display")
+bool showZones = input.bool(true, "Show neutral OB zones", group = "Display")
+bool showStructure = input.bool(true, "Show confirmed 5M levels and confirmation times", group = "Display")
+bool showPanel = input.bool(true, "Show process panel", group = "Display")
+string panelCorner = input.string("Top right", "Panel position", options = ["Top right", "Top left", "Bottom right", "Bottom left"], group = "Display")
+string panelTimezone = input.string("Asia/Jerusalem", "Panel time zone", group = "Display")
+bool sendAlerts = input.bool(true, "Enable alert() messages", group = "Alerts")
+
+if barstate.isfirst and (not chart.is_standard or not timeframe.isminutes or timeframe.multiplier != 1)
+    runtime.error("Use this indicator on STANDARD 1-MINUTE candles. It requests closed 5M context internally.")
+
+// This function runs inside request.security(), on the 5M dataset.
+htfContexts() =>
+    float ph = ta.pivothigh(high, majorLen, majorLen)
+    float pl = ta.pivotlow(low, majorLen, majorLen)
+    var float structuralHigh = na
+    var float structuralLow = na
+    var int highBar = na
+    var int lowBar = na
+    var int usedHigh = na
+    var int usedLow = na
+    var int highPivotTime = na
+    var int lowPivotTime = na
+    var int highConfirmedAt = na
+    var int lowConfirmedAt = na
+    var int attemptedLow = na
+    var int attemptedHigh = na
+    var int shortAttemptClose = na
+    var int longAttemptClose = na
+    var int shortResetClose = na
+    var int longResetClose = na
+    var bool shortRetryReady = false
+    var bool longRetryReady = false
+    var int shortID = na
+    var int shortSourceClose = na
+    var float shortTop = na
+    var float shortBottom = na
+    var float shortExtreme = na
+    var int longID = na
+    var int longSourceClose = na
+    var float longTop = na
+    var float longBottom = na
+    var float longExtreme = na
+    if not na(ph)
+        structuralHigh := ph
+        highBar := bar_index - majorLen
+        highPivotTime := time[majorLen]
+        highConfirmedAt := time_close
+    if not na(pl)
+        structuralLow := pl
+        lowBar := bar_index - majorLen
+        lowPivotTime := time[majorLen]
+        lowConfirmedAt := time_close
+    // Only a close strictly BACK on the original side rearms a failed attempt.
+    // A touch/equality, an intrabar wick, or time spent below/above cannot rearm it.
+    // A newly confirmed structural pivot has its own identity and needs no retry.
+    if not na(attemptedLow) and attemptedLow == lowBar and (na(usedLow) or usedLow != lowBar) and not na(shortAttemptClose) and time_close > shortAttemptClose and close > structuralLow
+        shortRetryReady := true
+        shortResetClose := time_close
+    if not na(attemptedHigh) and attemptedHigh == highBar and (na(usedHigh) or usedHigh != highBar) and not na(longAttemptClose) and time_close > longAttemptClose and close < structuralHigh
+        longRetryReady := true
+        longResetClose := time_close
+    bool shortUnconsumed = na(usedLow) or lowBar != usedLow
+    bool longUnconsumed = na(usedHigh) or highBar != usedHigh
+    bool shortFirstAttempt = na(attemptedLow) or attemptedLow != lowBar
+    bool longFirstAttempt = na(attemptedHigh) or attemptedHigh != highBar
+    bool shortCanAttempt = shortUnconsumed and (shortFirstAttempt or (shortRetryReady and not na(shortResetClose) and time_close > shortResetClose))
+    bool longCanAttempt = longUnconsumed and (longFirstAttempt or (longRetryReady and not na(longResetClose) and time_close > longResetClose))
+    // BEGIN OB AUDIT STATE -- observation only, never an entry predicate.
+    var int aSCrosses = 0
+    var int aSUsed = 0
+    var int aSLeg = 0
+    var int aSMissing = 0
+    var int aSDeparture = 0
+    var int aSStop = 0
+    var int aSCreated = 0
+    var int aSCode = 0
+    var int aSWhen = na
+    var int aLCrosses = 0
+    var int aLUsed = 0
+    var int aLLeg = 0
+    var int aLMissing = 0
+    var int aLDeparture = 0
+    var int aLStop = 0
+    var int aLCreated = 0
+    var int aLCode = 0
+    var int aLWhen = na
+    int aSUsedBefore = usedLow
+    int aLUsedBefore = usedHigh
+    bool aSFound = false
+    bool aLFound = false
+    float aSTop = na
+    float aSBottom = na
+    float aLTop = na
+    float aLBottom = na
+    // END OB AUDIT STATE
+    bool bearBOS = not na(structuralLow) and close < structuralLow and close[1] >= structuralLow
+    bool bullBOS = not na(structuralHigh) and close > structuralHigh and close[1] <= structuralHigh
+    int shortOrigin = na
+    int longOrigin = na
+    if bearBOS and shortCanAttempt and not na(lowBar)
+        int span = math.min(maxLeg, bar_index - lowBar - 1)
+        float peak = na
+        if span >= 1
+            for n = 1 to span
+                if na(peak) or high[n] > peak
+                    peak := high[n]
+                    shortOrigin := n
+    if bullBOS and longCanAttempt and not na(highBar)
+        int span = math.min(maxLeg, bar_index - highBar - 1)
+        float trough = na
+        if span >= 1
+            for n = 1 to span
+                if na(trough) or low[n] < trough
+                    trough := low[n]
+                    longOrigin := n
+    if bearBOS and shortCanAttempt
+        attemptedLow := lowBar
+        shortAttemptClose := time_close
+        shortRetryReady := false
+        shortResetClose := na
+        bool validLeg = not na(shortOrigin)
+        if validLeg
+            int originOffset = shortOrigin
+            for k = 0 to obSearch - 1
+                int n = originOffset + k
+                if n <= bar_index - lowBar and not na(close[n]) and close[n] > open[n]
+                    aSFound := true // OB AUDIT ONLY
+                    aSTop := high[n] // OB AUDIT ONLY
+                    aSBottom := low[n] // OB AUDIT ONLY
+                    // Require a closed departure below OB; permit overlap by wick.
+                    // Formation is invalid if this candle already breaches the stop.
+                    bool sourceIntact = true
+                    for q = 0 to n - 1
+                        if high[q] >= high[n] + stopTicks * syminfo.mintick
+                            sourceIntact := false
+                    if close < low[n] and sourceIntact
+                        shortID := time_close
+                        shortSourceClose := time_close[n]
+                        shortTop := high[n]
+                        shortBottom := low[n]
+                        shortExtreme := low
+                        usedLow := lowBar
+                    break
+    if bullBOS and longCanAttempt
+        attemptedHigh := highBar
+        longAttemptClose := time_close
+        longRetryReady := false
+        longResetClose := na
+        bool validLeg = not na(longOrigin)
+        if validLeg
+            int originOffset = longOrigin
+            for k = 0 to obSearch - 1
+                int n = originOffset + k
+                if n <= bar_index - highBar and not na(close[n]) and close[n] < open[n]
+                    aLFound := true // OB AUDIT ONLY
+                    aLTop := high[n] // OB AUDIT ONLY
+                    aLBottom := low[n] // OB AUDIT ONLY
+                    bool sourceIntact = true
+                    for q = 0 to n - 1
+                        if low[q] <= low[n] - stopTicks * syminfo.mintick
+                            sourceIntact := false
+                    if close > high[n] and sourceIntact
+                        longID := time_close
+                        longSourceClose := time_close[n]
+                        longTop := high[n]
+                        longBottom := low[n]
+                        longExtreme := high
+                        usedHigh := highBar
+                    break
+    // BEGIN OB AUDIT COUNTS -- cumulative closed-5M events, not daily trades.
+    if bearBOS
+        aSCrosses += 1
+        aSWhen := time_close
+        if not na(aSUsedBefore) and aSUsedBefore == lowBar
+            aSUsed += 1
+            aSCode := 2
+        else if not shortCanAttempt
+            aSCode := 9
+        else if na(shortOrigin)
+            aSLeg += 1
+            aSCode := 3
+        else if not aSFound
+            aSMissing += 1
+            aSCode := 6
+        else if close >= aSBottom
+            aSDeparture += 1
+            aSCode := 7
+        else if na(shortID) or shortID != time_close
+            aSStop += 1
+            aSCode := 8
+        else
+            aSCreated += 1
+            aSCode := 1
+    if bullBOS
+        aLCrosses += 1
+        aLWhen := time_close
+        if not na(aLUsedBefore) and aLUsedBefore == highBar
+            aLUsed += 1
+            aLCode := 2
+        else if not longCanAttempt
+            aLCode := 9
+        else if na(longOrigin)
+            aLLeg += 1
+            aLCode := 3
+        else if not aLFound
+            aLMissing += 1
+            aLCode := 6
+        else if close <= aLTop
+            aLDeparture += 1
+            aLCode := 7
+        else if na(longID) or longID != time_close
+            aLStop += 1
+            aLCode := 8
+        else
+            aLCreated += 1
+            aLCode := 1
+    // END OB AUDIT COUNTS
+    // Current readiness is separate from the HISTORICAL last BOS outcome.
+    // A pivot/order problem may disappear later, but never creates a past setup.
+    bool shortTriedNow = not na(attemptedLow) and attemptedLow == lowBar
+    bool longTriedNow = not na(attemptedHigh) and attemptedHigh == highBar
+    int shortWait = na(lowBar) ? 10 : (not na(usedLow) and usedLow == lowBar) ? 2 : (shortTriedNow and not shortRetryReady) ? 9 : close < structuralLow ? 11 : 0
+    int longWait = na(highBar) ? 10 : (not na(usedHigh) and usedHigh == highBar) ? 2 : (longTriedNow and not longRetryReady) ? 9 : close > structuralHigh ? 11 : 0
+    [shortID, shortSourceClose, shortTop, shortBottom, shortExtreme, longID, longSourceClose, longTop, longBottom, longExtreme, aSCrosses, aSUsed, aSLeg, aSMissing, aSDeparture, aSStop, aSCreated, aSCode, aSWhen, aLCrosses, aLUsed, aLLeg, aLMissing, aLDeparture, aLStop, aLCreated, aLCode, aLWhen, structuralHigh, structuralLow, highPivotTime, lowPivotTime, highConfirmedAt, lowConfirmedAt, shortWait, longWait]
+
+// Offset EVERY exported value in the HTF context, including its event IDs.
+// Cached context IDs persist; the 1M engine consumes each ID at most once.
+closedHtfContexts() =>
+    [si, ss, st, sb, se, li, ls, lt, lb, le, sCrossN, sUsedN, sLegN, sMissingN, sDepartureN, sStopN, sCreatedN, sCodeN, sWhenN, lCrossN, lUsedN, lLegN, lMissingN, lDepartureN, lStopN, lCreatedN, lCodeN, lWhenN, sh, sl, hp, lp, hc, lc, sw, lw] = htfContexts()
+    [si[1], ss[1], st[1], sb[1], se[1], li[1], ls[1], lt[1], lb[1], le[1], time_close[1], sCrossN[1], sUsedN[1], sLegN[1], sMissingN[1], sDepartureN[1], sStopN[1], sCreatedN[1], sCodeN[1], sWhenN[1], lCrossN[1], lUsedN[1], lLegN[1], lMissingN[1], lDepartureN[1], lStopN[1], lCreatedN[1], lCodeN[1], lWhenN[1], sh[1], sl[1], hp[1], lp[1], hc[1], lc[1], sw[1], lw[1]]
+
+[shortContextID, shortSourceClose, shortTop5M, shortBottom5M, shortExtreme5M, longContextID, longSourceClose, longTop5M, longBottom5M, longExtreme5M, lastClosed5M, htfShortCrosses, htfShortUsed, htfShortLeg, htfShortMissing, htfShortDeparture, htfShortStop, htfShortCreated, htfShortCode, htfShortWhen, htfLongCrosses, htfLongUsed, htfLongLeg, htfLongMissing, htfLongDeparture, htfLongStop, htfLongCreated, htfLongCode, htfLongWhen, structuralHigh5M, structuralLow5M, highPivotTime5M, lowPivotTime5M, highConfirmedAt5M, lowConfirmedAt5M, shortWait5M, longWait5M] = request.security(syminfo.tickerid, "5", closedHtfContexts(), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+
+type SourceRecord
+    int source = na
+    int firstBorn = na
+    int deadline = na
+    int evaluations = 0
+    int retries = 0
+    bool terminal = false
+    string reason = "Source not yet admitted"
+
+type Stats
+    int received = 0
+    int admitted = 0
+    int sweeps = 0
+    int expired = 0
+    int invalid = 0
+    int early = 0
+    int sequence = 0
+    int targetGone = 0
+    int risk = 0
+    int reward = 0
+    int duplicate = 0
+    int importRejected = 0
+    int capacity = 0
+    int confirmations = 0
+    int sameBarConfirmed = 0
+    int merged = 0
+    int retries = 0
+    int rechecks = 0
+    int busySources = 0
+    int resolvedSources = 0
+    string lastReason = "Waiting for closed 5M BOS + OB"
+    int lastReasonWhen = na
+
+type Setup
+    int phase = 0
+    int born = na
+    int source = na
+    int contextID = na
+    float top = na
+    float bottom = na
+    float idm = na
+    float extreme = na
+    float stop = na
+    float target = na
+    int retryAfter = na
+    int retries = 0
+    int touchedAt = na
+    int deadline = na
+    SourceRecord record = na
+    bool compactSignal = false
+    box zone = na
+    string reason = "Waiting for 5M BOS + OB"
+
+method beginSetup(Setup s, int side, int eventID, int sourceClose, float top5M, float bottom5M, float extreme5M, array<float> prices, array<int> pivotTimes) =>
+    bool shortSide = side == -1
+    bool recent = not na(eventID) and eventID <= time and time - eventID < maxWait * 60000
+    bool geometryOK = not na(sourceClose) and not na(top5M) and not na(bottom5M) and not na(extreme5M) and top5M > bottom5M
+    // Do not discard an import candle just because it touches the OB.
+    // advance() applies the same stop, sweep, target and rejection checks to it.
+    if recent and geometryOK
+        s.phase := 1
+        s.born := bar_index
+        s.source := sourceClose
+        s.contextID := eventID
+        s.top := top5M
+        s.bottom := bottom5M
+        // The initial target anchor must be known before the import candle.
+        s.extreme := extreme5M
+        s.stop := shortSide ? s.top + stopTicks * syminfo.mintick : s.bottom - stopTicks * syminfo.mintick
+        s.reason := "Closed 5M OB; need 1M inducement pivot"
+        if array.size(prices) > 0
+            for j = 0 to array.size(prices) - 1
+                float p = array.get(prices, j)
+                int pTime = array.get(pivotTimes, j)
+                bool insideLeg = shortSide ? p < s.bottom and p > s.extreme : p > s.top and p < s.extreme
+                if pTime >= s.source and pTime < time and insideLeg
+                    s.idm := p
+                    s.phase := 2
+                    s.reason := "5M OB ready; need 1M liquidity sweep"
+                    break
+        if showZones
+            string zoneText = (shortSide ? "SHORT" : "LONG") + " OB\n5M formed " + str.format_time(eventID, "HH:mm", panelTimezone) + " | 1M seen " + str.format_time(time_close, "HH:mm", panelTimezone)
+            s.zone := box.new(bar_index, s.top, bar_index + 1, s.bottom, border_color = color.gray, bgcolor = color.new(color.gray, 90), text = zoneText, text_color = color.silver, text_size = size.tiny, text_halign = text.align_left)
+    else
+        s.reason := not recent ? "Import rejected: stale context" : "Import rejected: invalid OB geometry"
+    s.phase > 0
+
+method resetAttempt(Setup s, string why, Stats stats) =>
+    s.touchedAt := na
+    if allowRetry and s.retries < maxRetries
+        s.retries += 1
+        stats.retries += 1
+        if not na(s.record)
+            SourceRecord r = s.record
+            r.retries := s.retries
+        s.phase := 1
+        s.idm := na
+        s.target := na
+        s.retryAfter := time_close
+        s.reason := "Retry: " + why + "; need NEW 1M inducement pivot after departure"
+    else
+        s.phase := 0
+        s.reason := "Rejected: " + why + "; retry limit/off"
+
+method confirmEntry(Setup s, int side, float anchor, bool compact, Stats stats) =>
+    s.target := anchor
+    float riskPoints = side == -1 ? s.stop - close : close - s.stop
+    float rewardPoints = side == -1 ? close - anchor : anchor - close
+    bool signal = false
+    if na(riskPoints) or riskPoints <= 0
+        // Invalid stop geometry cannot be repaired by waiting for a new pivot.
+        stats.risk += 1
+        s.phase := 0
+        s.reason := "Rejected permanently: nonpositive risk / invalid stop geometry"
+    else if capStop and riskPoints > maxStop
+        stats.risk += 1
+        s.resetAttempt("signal-to-stop distance exceeds enabled limit", stats)
+    else if na(rewardPoints) or rewardPoints <= 0
+        stats.reward += 1
+        s.resetAttempt("target / reward exhausted", stats)
+    else if rewardPoints / riskPoints < minRR
+        stats.reward += 1
+        s.resetAttempt("reward-risk below enabled minimum", stats)
+    else
+        s.phase := 0
+        signal := true
+        s.compactSignal := compact
+        stats.confirmations += 1
+        if compact
+            stats.sameBarConfirmed += 1
+        s.reason := compact ? "Entry confirmed: supported same-bar sweep + retest" : "Entry confirmed: later-bar retest"
+    signal
+
+method advance(Setup s, int side, float newMinor, Stats stats) =>
+    bool signal = false
+    bool shortSide = side == -1
+    int initialPhase = s.phase
+    string oldReason = s.reason
+    if initialPhase > 0
+        if not na(s.zone)
+            box.set_right(s.zone, bar_index)
+        bool expired = bar_index - s.born >= maxWait or (not na(s.deadline) and bar_index >= s.deadline)
+        bool invalid = shortSide ? high >= s.stop : low <= s.stop
+        bool touchedOB = shortSide ? high >= s.bottom : low <= s.top
+        bool rejected = shortSide ? close < s.bottom and close < open : close > s.top and close > open
+        if expired
+            stats.expired += 1
+            s.phase := 0
+            s.reason := "Expired: maximum 1M setup age"
+        else if invalid
+            stats.invalid += 1
+            s.phase := 0
+            s.reason := "Invalidated: price breached OB stop"
+        else if initialPhase == 1 or initialPhase == 2
+            // Preserve a target known BEFORE this candle for a same-bar signal.
+            float priorExtreme = s.extreme
+            s.extreme := shortSide ? math.min(s.extreme, low) : math.max(s.extreme, high)
+            if initialPhase == 1 and not na(newMinor)
+                int pTime = time[minorLen]
+                bool insideLeg = shortSide ? newMinor < s.bottom and newMinor > s.extreme : newMinor > s.top and newMinor < s.extreme
+                if pTime >= s.source and (na(s.retryAfter) or (pTime > s.retryAfter and not touchedOB)) and insideLeg
+                    s.idm := newMinor
+                    s.phase := 2
+                    s.reason := "Need 1M liquidity sweep"
+            float sweepLevel = shortSide ? s.idm + sweepTicks * syminfo.mintick : s.idm - sweepTicks * syminfo.mintick
+            bool swept = s.phase == 2 and (shortSide ? high >= sweepLevel : low <= sweepLevel)
+            if swept
+                stats.sweeps += 1
+                if touchedOB
+                    // A gap open inside/past the OB cannot establish this order.
+                    // IDM must already have existed before this candle began.
+                    // Equality supports an IDM exactly one sweep-distance from OB.
+                    bool levelOrder = shortSide ? open < sweepLevel and sweepLevel <= s.bottom : open > sweepLevel and sweepLevel >= s.top
+                    bool supported = allowSameBar and initialPhase == 2 and levelOrder
+                    bool oldTargetTouched = shortSide ? low <= priorExtreme : high >= priorExtreme
+                    if not supported
+                        stats.sequence += 1
+                        s.resetAttempt("same-bar path unsupported / disabled", stats)
+                    else if oldTargetTouched
+                        stats.targetGone += 1
+                        s.resetAttempt("pre-bar target touched before confirmation", stats)
+                    else
+                        s.phase := 3
+                        s.touchedAt := bar_index
+                        s.target := priorExtreme
+                        s.reason := "Sweep + OB touch; need closed directional rejection"
+                        if rejected
+                            signal := s.confirmEntry(side, priorExtreme, true, stats)
+                else
+                    s.phase := 3
+                    s.target := s.extreme
+                    s.reason := "Sweep confirmed; need later 1M retest + rejection"
+            else if touchedOB and (na(s.retryAfter) or initialPhase == 2)
+                stats.early += 1
+                s.resetAttempt("OB touched before known inducement sweep", stats)
+        else if initialPhase == 3
+            bool targetGone = shortSide ? low <= s.target : high >= s.target
+            if targetGone
+                stats.targetGone += 1
+                s.resetAttempt("target exhausted before entry", stats)
+            else
+                if touchedOB
+                    s.touchedAt := bar_index
+                bool recentTouch = not na(s.touchedAt) and bar_index - s.touchedAt <= retestConfirmBars
+                if recentTouch and rejected
+                    signal := s.confirmEntry(side, s.target, false, stats)
+                else
+                    s.reason := recentTouch ? "OB touched; need directional close within touch window" : "Need new OB retest; no recent touch"
+    // Record terminal resolution even when the candidate is later merged or
+    // suppressed by an opposite-side conflict. A confirmed candidate is consumed.
+    if initialPhase > 0 and s.phase == 0 and not na(s.record)
+        SourceRecord r = s.record
+        r.terminal := true
+        r.reason := s.reason
+    if s.reason != oldReason
+        stats.lastReason := s.reason
+        stats.lastReasonWhen := time_close
+    // End labels describe the final state; resets keep the existing box alive.
+    if initialPhase > 0 and s.phase == 0 and not na(s.zone)
+        box.set_text(s.zone, (shortSide ? "SHORT" : "LONG") + " OB\nformed " + str.format_time(s.contextID, "HH:mm", panelTimezone) + " | ended " + str.format_time(time_close, "HH:mm", panelTimezone) + "\n" + s.reason)
+    signal
+
+scanPool(array<Setup> pool, int side, float newMinor, Stats stats) =>
+    bool found = false
+    Setup winner = na
+    if array.size(pool) > 0
+        // Newest candidates first. All candidates still receive this bar.
+        for j = array.size(pool) - 1 to 0
+            Setup candidate = array.get(pool, j)
+            bool ready = candidate.advance(side, newMinor, stats)
+            if ready
+                if not found
+                    winner := candidate
+                    found := true
+                else
+                    // One circle/alert per side/bar, even if zones overlap.
+                    stats.merged += 1
+            if candidate.phase == 0
+                array.remove(pool, j)
+    [found, winner]
+
+// Registry records are separate from live candidates. Failed import validation
+// alone does not consume a source, but all rechecks share its first age limit.
+admitContext(array<Setup> pool, array<SourceRecord> records, Stats stats, int side, int eventID, int sourceClose, float top5M, float bottom5M, float extreme5M, array<float> prices, array<int> pivotTimes, float newMinor) =>
+    bool ready = false
+    Setup winner = na
+    stats.received += 1
+    SourceRecord record = na
+    if array.size(records) > 0
+        for j = array.size(records) - 1 to 0
+            SourceRecord r = array.get(records, j)
+            if r.source == sourceClose
+                record := r
+                break
+    if na(record)
+        record := SourceRecord.new()
+        record.source := sourceClose
+        record.firstBorn := bar_index
+        // Preserve the original bar-count lifetime across session gaps.
+        record.deadline := bar_index + maxWait
+        array.push(records, record)
+        // One side can form at most one new context per 5M candle. Retaining
+        // 1000 records exceeds maxLeg+obSearch (<=350 5M bars) plus maxWait.
+        if array.size(records) > 1000
+            array.shift(records)
+    bool busy = false
+    if array.size(pool) > 0
+        for j = 0 to array.size(pool) - 1
+            Setup active = array.get(pool, j)
+            if active.phase > 0 and active.source == sourceClose
+                busy := true
+    if record.terminal or bar_index >= record.deadline
+        record.terminal := true
+        stats.duplicate += 1
+        stats.resolvedSources += 1
+        stats.lastReason := "Source resolved / deadline reached: " + record.reason
+        stats.lastReasonWhen := time_close
+    else if busy
+        stats.busySources += 1
+        stats.lastReason := "Source already active; existing attempt retained"
+        stats.lastReasonWhen := time_close
+    else
+        if record.evaluations > 0
+            stats.rechecks += 1
+        record.evaluations += 1
+        Setup candidate = Setup.new()
+        bool admitted = candidate.beginSetup(side, eventID, sourceClose, top5M, bottom5M, extreme5M, prices, pivotTimes)
+        candidate.record := record
+        candidate.born := record.firstBorn
+        candidate.deadline := record.deadline
+        candidate.retries := record.retries
+        stats.lastReason := candidate.reason
+        stats.lastReasonWhen := time_close
+        record.reason := candidate.reason
+        if admitted
+            stats.admitted += 1
+            ready := candidate.advance(side, newMinor, stats)
+            if ready
+                winner := candidate
+            if candidate.phase > 0
+                if array.size(pool) >= maxCandidates
+                    Setup oldest = array.shift(pool)
+                    oldest.phase := 0
+                    oldest.reason := "Resolved: candidate capacity limit"
+                    if not na(oldest.record)
+                        SourceRecord oldRecord = oldest.record
+                        oldRecord.terminal := true
+                        oldRecord.reason := oldest.reason
+                    if not na(oldest.zone)
+                        box.set_right(oldest.zone, bar_index)
+                        box.set_text(oldest.zone, oldest.reason)
+                    stats.capacity += 1
+                array.push(pool, candidate)
+        else
+            stats.importRejected += 1
+    [ready, winner]
+
+viewPool(array<Setup> pool) =>
+    Setup selected = Setup.new()
+    if array.size(pool) > 0
+        for j = 0 to array.size(pool) - 1
+            Setup candidate = array.get(pool, j)
+            if candidate.phase >= selected.phase
+                selected := candidate
+    selected
+
+filteredCount(Stats stats) =>
+    stats.expired + stats.invalid + stats.early + stats.sequence + stats.targetGone + stats.risk + stats.reward + stats.importRejected
+
+float mh = ta.pivothigh(high, minorLen, minorLen)
+float ml = ta.pivotlow(low, minorLen, minorLen)
+var array<float> minorHighPrices = array.new_float()
+var array<int> minorHighTimes = array.new_int()
+var array<float> minorLowPrices = array.new_float()
+var array<int> minorLowTimes = array.new_int()
+var array<Setup> shortPool = array.new<Setup>()
+var array<Setup> longPool = array.new<Setup>()
+var array<SourceRecord> shortRecords = array.new<SourceRecord>()
+var array<SourceRecord> longRecords = array.new<SourceRecord>()
+var Stats shortStats = Stats.new()
+var Stats longStats = Stats.new()
+var int seenShortContext = na
+var int seenLongContext = na
+var int totalShort = 0
+var int totalLong = 0
+var int todayShort = 0
+var int todayLong = 0
+var int previousShort = 0
+var int previousLong = 0
+var string signalDay = ""
+var string previousDay = ""
+var string lastSide = "None"
+var int lastSignalTime = na
+var float lastStop = na
+var float lastTarget = na
+var int lastContextID = na
+var int conflictingBars = 0
+bool shortSignal = false
+bool longSignal = false
+
+if barstate.isconfirmed
+    string barDay = str.format_time(time_close, "yyyy-MM-dd", panelTimezone)
+    if barDay != signalDay
+        previousDay := signalDay
+        previousShort := todayShort
+        previousLong := todayLong
+        todayShort := 0
+        todayLong := 0
+        signalDay := barDay
+    if not na(lastClosed5M) and lastClosed5M > time
+        runtime.error("Unexpected future 5M context.")
+
+    [sReady, sWinner] = scanPool(shortPool, -1, mh, shortStats)
+    [lReady, lWinner] = scanPool(longPool, 1, ml, longStats)
+    bool newShort = not na(shortContextID) and (na(seenShortContext) or shortContextID != seenShortContext)
+    bool newLong = not na(longContextID) and (na(seenLongContext) or longContextID != seenLongContext)
+    if newShort
+        seenShortContext := shortContextID
+        if enableShort
+            [newReady, newWinner] = admitContext(shortPool, shortRecords, shortStats, -1, shortContextID, shortSourceClose, shortTop5M, shortBottom5M, shortExtreme5M, minorHighPrices, minorHighTimes, mh)
+            if newReady
+                if sReady
+                    shortStats.merged += 1
+                sReady := true
+                sWinner := newWinner
+    if newLong
+        seenLongContext := longContextID
+        if enableLong
+            [newReady, newWinner] = admitContext(longPool, longRecords, longStats, 1, longContextID, longSourceClose, longTop5M, longBottom5M, longExtreme5M, minorLowPrices, minorLowTimes, ml)
+            if newReady
+                if lReady
+                    longStats.merged += 1
+                lReady := true
+                lWinner := newWinner
+
+    shortSignal := enableShort and sReady
+    longSignal := enableLong and lReady
+    if shortSignal and longSignal
+        shortSignal := false
+        longSignal := false
+        conflictingBars += 1
+
+    // Apply this candle's sweep/pruning and new pivots only AFTER admissions.
+    if array.size(minorHighPrices) > 0
+        for j = array.size(minorHighPrices) - 1 to 0
+            if high > array.get(minorHighPrices, j) or time - array.get(minorHighTimes, j) > 3000 * 60000
+                array.remove(minorHighPrices, j)
+                array.remove(minorHighTimes, j)
+    if array.size(minorLowPrices) > 0
+        for j = array.size(minorLowPrices) - 1 to 0
+            if low < array.get(minorLowPrices, j) or time - array.get(minorLowTimes, j) > 3000 * 60000
+                array.remove(minorLowPrices, j)
+                array.remove(minorLowTimes, j)
+    if not na(mh)
+        array.push(minorHighPrices, mh)
+        array.push(minorHighTimes, time[minorLen])
+        if array.size(minorHighPrices) > 500
+            array.shift(minorHighPrices)
+            array.shift(minorHighTimes)
+    if not na(ml)
+        array.push(minorLowPrices, ml)
+        array.push(minorLowTimes, time[minorLen])
+        if array.size(minorLowPrices) > 500
+            array.shift(minorLowPrices)
+            array.shift(minorLowTimes)
+
+    if shortSignal or longSignal
+        Setup winner = shortSignal ? sWinner : lWinner
+        lastSide := shortSignal ? "SHORT" : "LONG"
+        lastSignalTime := time_close
+        lastStop := winner.stop
+        lastTarget := winner.target
+        lastContextID := winner.contextID
+        if shortSignal
+            totalShort += 1
+            todayShort += 1
+        else
+            totalLong += 1
+            todayLong += 1
+        string signalID = syminfo.tickerid + "|OB5M_ENTRY1M_v6_1|" + str.tostring(lastContextID) + "|" + str.tostring(time) + "|" + lastSide
+        if sendAlerts
+            string payload = '{"event":"entry_signal","strategy":"OB5M_ENTRY1M_v6_1","signal_id":"' + signalID + '","side":"' + lastSide + '","ticker":"' + syminfo.tickerid + '","interval":"1","bar_open_ms":' + str.tostring(time) + ',"bar_close_ms":' + str.tostring(time_close) + ',"reference_price":' + str.tostring(close, format.mintick) + ',"stop":' + str.tostring(lastStop, format.mintick) + ',"target":' + str.tostring(lastTarget, format.mintick) + '}'
+            alert(payload, alert.freq_once_per_bar_close)
+
+// Structure is shown from its first confirmed 1M import, with no negative offset.
+// Only the latest high/low labels are retained; their tooltips distinguish pivot
+// occurrence, 5M confirmation, and 1M processing time.
+var int seenHighConfirmation = na
+var int seenLowConfirmation = na
+var label structuralHighLabel = na
+var label structuralLowLabel = na
+if barstate.isconfirmed and showStructure
+    if not na(highConfirmedAt5M) and (na(seenHighConfirmation) or highConfirmedAt5M != seenHighConfirmation)
+        seenHighConfirmation := highConfirmedAt5M
+        if not na(structuralHighLabel)
+            label.delete(structuralHighLabel)
+        string highTip = "Pivot occurred " + str.format_time(highPivotTime5M, "dd/MM HH:mm", panelTimezone) + "\n5M confirmed " + str.format_time(highConfirmedAt5M, "dd/MM HH:mm", panelTimezone) + "\n1M processed " + str.format_time(time_close, "dd/MM HH:mm", panelTimezone)
+        structuralHighLabel := label.new(bar_index, structuralHigh5M, "5M HIGH " + str.tostring(structuralHigh5M, format.mintick) + "\nconfirmed " + str.format_time(highConfirmedAt5M, "HH:mm", panelTimezone), style = label.style_label_down, color = color.new(color.purple, 70), textcolor = color.white, size = size.tiny, tooltip = highTip, force_overlay = true)
+    if not na(lowConfirmedAt5M) and (na(seenLowConfirmation) or lowConfirmedAt5M != seenLowConfirmation)
+        seenLowConfirmation := lowConfirmedAt5M
+        if not na(structuralLowLabel)
+            label.delete(structuralLowLabel)
+        string lowTip = "Pivot occurred " + str.format_time(lowPivotTime5M, "dd/MM HH:mm", panelTimezone) + "\n5M confirmed " + str.format_time(lowConfirmedAt5M, "dd/MM HH:mm", panelTimezone) + "\n1M processed " + str.format_time(time_close, "dd/MM HH:mm", panelTimezone)
+        structuralLowLabel := label.new(bar_index, structuralLow5M, "5M LOW " + str.tostring(structuralLow5M, format.mintick) + "\nconfirmed " + str.format_time(lowConfirmedAt5M, "HH:mm", panelTimezone), style = label.style_label_up, color = color.new(color.yellow, 75), textcolor = color.white, size = size.tiny, tooltip = lowTip, force_overlay = true)
+
+plot(showStructure ? structuralHigh5M : na, "Confirmed 5M structural HIGH", color = color.purple, style = plot.style_stepline, force_overlay = true)
+plot(showStructure ? structuralLow5M : na, "Confirmed 5M structural LOW", color = color.yellow, style = plot.style_stepline, force_overlay = true)
+plot(showStructure and shortWait5M == 0 ? structuralLow5M : na, "SHORT level awaiting fresh 5M BOS", color = color.white, linewidth = 2, style = plot.style_linebr, force_overlay = true)
+plot(showStructure and longWait5M == 0 ? structuralHigh5M : na, "LONG level awaiting fresh 5M BOS", color = color.white, linewidth = 2, style = plot.style_linebr, force_overlay = true)
+plot(highConfirmedAt5M, "5M HIGH confirmation (epoch ms)", display = display.data_window)
+plot(lowConfirmedAt5M, "5M LOW confirmation (epoch ms)", display = display.data_window)
+plot(shortWait5M, "Current SHORT 5M wait code", display = display.data_window)
+plot(longWait5M, "Current LONG 5M wait code", display = display.data_window)
+
+// Signal colors occur ONLY here. No panel or zone uses orange/cyan.
+plotshape(shortSignal, title = "SHORT orange circle", style = shape.circle, location = location.abovebar, color = #FF9800, size = size.normal, offset = 0)
+plotshape(longSignal, title = "LONG cyan circle", style = shape.circle, location = location.belowbar, color = #00E5FF, size = size.normal, offset = 0)
+plot(shortSignal or longSignal ? lastStop : na, "Signal stop", display = display.data_window)
+plot(shortSignal or longSignal ? lastTarget : na, "Signal target", display = display.data_window)
+plot(shortSignal ? -1 : longSignal ? 1 : 0, "Signal direction", display = display.data_window)
+plot(lastSignalTime, "Last signal close (epoch ms)", display = display.data_window)
+plot(lastClosed5M, "Last confirmed 5M close (epoch ms)", display = display.data_window)
+plot(totalShort, "Short signals in loaded history", display = display.data_window)
+plot(totalLong, "Long signals in loaded history", display = display.data_window)
+plot(todayShort, "Short signals today (panel timezone)", display = display.data_window)
+plot(todayLong, "Long signals today (panel timezone)", display = display.data_window)
+plot(previousShort, "Short signals previous observed date", display = display.data_window)
+plot(previousLong, "Long signals previous observed date", display = display.data_window)
+plot(shortStats.received, "Short 5M contexts received", display = display.data_window)
+plot(longStats.received, "Long 5M contexts received", display = display.data_window)
+plot(shortStats.importRejected, "Short imports rejected", display = display.data_window)
+plot(longStats.importRejected, "Long imports rejected", display = display.data_window)
+plot(shortStats.sequence, "Short same-bar path rejected", display = display.data_window)
+plot(longStats.sequence, "Long same-bar path rejected", display = display.data_window)
+plot(shortStats.targetGone, "Short target exhausted", display = display.data_window)
+plot(longStats.targetGone, "Long target exhausted", display = display.data_window)
+plot(shortStats.capacity, "Short capacity evictions", display = display.data_window)
+plot(longStats.capacity, "Long capacity evictions", display = display.data_window)
+plot(shortStats.merged, "Short same-bar candidate confirmations merged", display = display.data_window)
+plot(longStats.merged, "Long same-bar candidate confirmations merged", display = display.data_window)
+plot(conflictingBars, "Conflicting signal bars suppressed", display = display.data_window)
+alertcondition(shortSignal, "SHORT circle - confirmed close", "SHORT | {{ticker}} | {{interval}} | bar {{time}} | reference {{close}}")
+alertcondition(longSignal, "LONG circle - confirmed close", "LONG | {{ticker}} | {{interval}} | bar {{time}} | reference {{close}}")
+
+processStage(Setup s, bool ready, bool enabled) =>
+    not enabled ? "OFF" : ready ? "4 / 4" : str.tostring(s.phase) + " / 4"
+
+processNext(Setup s, bool ready, bool enabled, string side) =>
+    not enabled ? "Disabled" : ready ? side + " READY" : s.phase == 0 ? "5M BOS + OB" : s.phase == 1 ? "1M IDM pivot" : s.phase == 2 ? "1M liquidity sweep" : "1M retest + rejection"
+
+// Historical outcomes describe formation attempts, separately from current readiness.
+auditReason(int code) =>
+    switch code
+        1 => "5M context formed"
+        2 => "5M OB already formed from this level; waiting for a new pivot"
+        3 => "No closed pre-BOS leg after the broken reference pivot"
+        4 => "5M major pivots are not in the required order"
+        5 => "5M leg exceeds maximum age"
+        6 => "5M opposite OB candle not found in search window"
+        7 => "5M BOS close did not depart beyond the OB"
+        8 => "OB stop breached after source and before/at BOS"
+        9 => "Failed attempt: need a later 5M reset close, then a fresh BOS"
+        => "No closed 5M BOS event recorded"
+
+auditSummary(int code, int when) =>
+    auditReason(code) + (na(when) ? "" : " | " + str.format_time(when, "dd/MM HH:mm", panelTimezone))
+
+auditStamp(int code, int when) =>
+    na(when) ? "None" : str.tostring(code) + " @ " + str.format_time(when, "HH:mm", panelTimezone)
+
+plot(htfShortCode, "Audit SHORT last 5M outcome code", display = display.data_window)
+plot(htfLongCode, "Audit LONG last 5M outcome code", display = display.data_window)
+plot(htfShortWhen, "Audit SHORT last 5M decision close (epoch ms)", display = display.data_window)
+plot(htfLongWhen, "Audit LONG last 5M decision close (epoch ms)", display = display.data_window)
+
+// Display only: prices mirror the existing sweep/rejection comparisons.
+htfWaiting(int code, int side) =>
+    bool shortSide = side == -1
+    string p = str.tostring(shortSide ? structuralLow5M : structuralHigh5M, format.mintick)
+    code == 10 or na(code) ? (shortSide ? "Need confirmed\n5M LOW" : "Need confirmed\n5M HIGH") : code == 2 ? (shortSide ? "OB formed; need\nNEW 5M LOW" : "OB formed; need\nNEW 5M HIGH") : code == 9 ? "Reset: 5M close\n" + (shortSide ? "> " : "< ") + p : code == 3 ? (shortSide ? "Need confirmed\n5M HIGH" : "Need confirmed\n5M LOW") : code == 4 ? (shortSide ? "Need 5M HIGH\nafter LOW" : "Need 5M LOW\nafter HIGH") : code == 5 ? "Leg too old;\nneed new pivot" : code == 11 ? "Beyond level;\nneed fresh BOS" : "Need 5M close\n" + (shortSide ? "< " : "> ") + p
+
+compactNext(Setup s, bool ready, bool enabled, int side, int waitCode) =>
+    float level = side == -1 ? s.idm + sweepTicks * syminfo.mintick : s.idm - sweepTicks * syminfo.mintick
+    not enabled ? "Disabled" : ready ? "Signal confirmed" : s.phase == 0 ? htfWaiting(waitCode, side) : s.phase == 1 ? "1M IDM pivot" : s.phase == 2 ? "1M sweep\n" + (side == -1 ? ">= " : "<= ") + str.tostring(level, format.mintick) : "OB rejection\n" + (side == -1 ? "< " + str.tostring(s.bottom, format.mintick) : "> " + str.tostring(s.top, format.mintick))
+
+compactOutcome(int code, int when) =>
+    string label = code == 1 ? "OB formed" : code == 2 ? "Level used" : code == 3 ? "Need pivot" : code == 4 ? "Pivot order" : code == 5 ? "Leg too old" : code == 6 ? "No OB candle" : code == 7 ? "Close in OB" : code == 8 ? "Stop touched" : code == 9 ? "Need reset" : "No BOS"
+    label + (na(when) ? "" : "\n" + str.format_time(when, "dd/MM HH:mm", panelTimezone))
+
+compactCandidate(Stats stats) =>
+    string r = stats.lastReason
+    string candidateText = str.startswith(r, "Retry:") ? "Retry: need NEW IDM" : str.startswith(r, "Expired") ? "Setup expired" : str.startswith(r, "Invalidated") ? "OB stop breached" : str.contains(r, "before known") ? "Early OB touch" : str.contains(r, "same-bar path") ? "Path rejected" : str.contains(r, "pre-bar target") or str.contains(r, "target exhausted") ? "Target exhausted" : str.contains(r, "signal-to-stop") ? "Stop filter" : str.contains(r, "reward-risk") ? "Reward filter" : str.startswith(r, "Entry confirmed") ? "Signal confirmed" : str.startswith(r, "Skipped") ? "OB already evaluated" : str.startswith(r, "Import rejected") ? "Import rejected" : str.contains(r, "need 1M inducement") ? "Need IDM pivot" : str.contains(r, "liquidity sweep") ? "Need sweep" : str.contains(r, "rejection") ? "Need rejection" : "No 1M candidate"
+    candidateText + (na(stats.lastReasonWhen) ? "" : "\n" + str.format_time(stats.lastReasonWhen, "dd/MM HH:mm", panelTimezone))
+
+activeZoneText(Setup s) =>
+    s.phase == 0 ? "-" : str.tostring(s.bottom, format.mintick) + " - " + str.tostring(s.top, format.mintick) + "\nformed " + str.format_time(s.contextID, "HH:mm", panelTimezone)
+
+referenceText(int side) =>
+    float p = side == -1 ? structuralLow5M : structuralHigh5M
+    int when = side == -1 ? lowConfirmedAt5M : highConfirmedAt5M
+    na(p) ? "-" : str.tostring(p, format.mintick) + "\nknown " + str.format_time(when, "HH:mm", panelTimezone)
+
+// Compact by default. Expanded counters cover closed 5M and 1M separately.
+currentBlock(Setup s, Stats stats, int side, int waitCode, bool enabled) =>
+    string answer = "Disabled"
+    if enabled
+        if s.phase == 0
+            answer := htfWaiting(waitCode, side)
+        else if s.phase == 1
+            answer := na(s.retryAfter) ? "Need confirmed 1M IDM inside leg" : "Retry: NEW pivot occurrence > " + str.format_time(s.retryAfter, "HH:mm:ss", panelTimezone) + "; confirm away from OB"
+        else if s.phase == 2
+            float level = side == -1 ? s.idm + sweepTicks * syminfo.mintick : s.idm - sweepTicks * syminfo.mintick
+            answer := "Need 1M sweep " + (side == -1 ? ">= " : "<= ") + str.tostring(level, format.mintick)
+        else
+            bool memory = not na(s.touchedAt) and bar_index - s.touchedAt <= retestConfirmBars
+            answer := memory ? "Touch saved: need " + (side == -1 ? "bearish close < " : "bullish close > ") + str.tostring(side == -1 ? s.bottom : s.top, format.mintick) : "Need OB touch, then directional close"
+    answer
+
+lifetimeText(Setup s) =>
+    s.phase == 0 ? "No active candidate" : "Age " + str.tostring(bar_index - s.born) + "/" + str.tostring(maxWait) + " bars | retries " + str.tostring(s.retries) + "/" + str.tostring(maxRetries) + (na(s.touchedAt) ? " | touch: none" : " | touch age " + str.tostring(bar_index - s.touchedAt) + "/" + str.tostring(retestConfirmBars))
+
+poolStages(array<Setup> pool) =>
+    int needPivot = 0
+    int needSweep = 0
+    int needRetest = 0
+    if array.size(pool) > 0
+        for j = 0 to array.size(pool) - 1
+            Setup c = array.get(pool, j)
+            if c.phase == 1
+                needPivot += 1
+            else if c.phase == 2
+                needSweep += 1
+            else if c.phase == 3
+                needRetest += 1
+    "Pivot " + str.tostring(needPivot) + " | Sweep " + str.tostring(needSweep) + " | Retest " + str.tostring(needRetest)
+
+string panelPosition = panelCorner == "Top left" ? position.top_left : panelCorner == "Bottom right" ? position.bottom_right : panelCorner == "Bottom left" ? position.bottom_left : position.top_right
+var table panel = table.new(panelPosition, 3, showDiagnostics ? 35 : 14, bgcolor = color.rgb(25, 27, 32), border_color = color.new(color.gray, 65), border_width = 1)
+
+// BEGIN ROI LIVE PANEL V1 -- optical transport only; no strategy rule changes.
+// 52 bytes, big endian, MSB-first: RBT1/profile/flags/interval/symbol/
+// heartbeat/signal close/emitted/direction/realtime epoch/Fletcher32/reserved.
+// A fixed table remains visible when chart bars are panned or zoomed.
+// Never derive this packet from chart.left/right_visible_bar_time.
+bool roiShow = input.bool(false, "Show bot realtime signal panel", group="Bot realtime link")
+float roiCellWidth = input.float(0.6, "Link cell width (% pane)", minval=0.4, maxval=2, step=0.1, group="Bot realtime link")
+float roiCellHeight = input.float(0.9, "Link cell height (% pane)", minval=0.7, maxval=3, step=0.1, group="Bot realtime link")
+const string roiAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_!:.-/"
+varip int roiEpoch = 0
+varip int roiClose = 0
+varip int roiEmitted = 0
+varip int roiDirection = 0
+
+roiPut(array<int> data, int offset, int number, int count) =>
+    int remaining = number
+    for step = 0 to count - 1
+        array.set(data, offset + count - 1 - step, remaining % 256)
+        remaining := int(math.floor(remaining / 256))
+
+if barstate.isrealtime
+    if roiEpoch == 0
+        roiEpoch := int(math.floor(timenow / 1000))
+    // The adapter below uses EXACTLY the existing confirmed signal booleans.
+    if longSignal or shortSignal
+        roiClose := int(math.floor(time_close / 1000))
+        roiEmitted := int(math.floor(timenow / 1000))
+        roiDirection := longSignal ? 1 : 2
+
+var table roiLink = table.new(position.middle_left, 28, 18, bgcolor=color.black,
+     frame_width=0, border_width=0, force_overlay=false)
+// Repaint on every realtime execution: Pine rolls table drawings back between
+// ticks. A varip redraw throttle would survive rollback while the table would not.
+if barstate.islast and roiShow
+    array<int> roiBytes = array.new_int(52, 0)
+    array.set(roiBytes, 0, 82)
+    array.set(roiBytes, 1, 66)
+    array.set(roiBytes, 2, 84)
+    array.set(roiBytes, 3, 49)
+    array.set(roiBytes, 4, 2)
+    // tickerid can be an extended JSON identifier (session/adjustment data).
+    // Transport the canonical exchange:symbol while retaining chart.is_standard.
+    string roiTicker = ticker.standard(syminfo.tickerid)
+    bool roiSymbolOK = str.length(roiTicker) >= 1 and str.length(roiTicker) <= 20
+    array.set(roiBytes, 8, str.length(roiTicker))
+    for index = 0 to math.min(19, str.length(roiTicker) - 1)
+        int letter = str.pos(roiAlphabet, str.substring(roiTicker, index, index + 1))
+        if na(letter)
+            roiSymbolOK := false
+        else
+            array.set(roiBytes, 9 + index, letter + 1)
+    array.set(roiBytes, 5, barstate.isrealtime and chart.is_standard and roiSymbolOK ? 3 : 0)
+    roiPut(roiBytes, 6, int(timeframe.in_seconds()), 2)
+    roiPut(roiBytes, 29, int(math.floor(timenow / 1000)), 4)
+    roiPut(roiBytes, 33, roiClose, 4)
+    roiPut(roiBytes, 37, roiEmitted, 4)
+    array.set(roiBytes, 41, roiDirection)
+    roiPut(roiBytes, 42, roiEpoch, 4)
+    int roiSum1 = 0
+    int roiSum2 = 0
+    for word = 0 to 22
+        roiSum1 := (roiSum1 + array.get(roiBytes, word * 2) * 256 + array.get(roiBytes, word * 2 + 1)) % 65535
+        roiSum2 := (roiSum2 + roiSum1) % 65535
+    roiPut(roiBytes, 46, roiSum1, 2)
+    roiPut(roiBytes, 48, roiSum2, 2)
+    for row = 0 to 17
+        for column = 0 to 27
+            bool frameCell = row == 0 or row == 17 or column == 0 or column == 27
+            color roiColor = color.rgb(230, 0, 230)
+            if not frameCell
+                int bitIndex = (row - 1) * 26 + column - 1
+                int byteValue = array.get(roiBytes, int(math.floor(bitIndex / 8)))
+                int bitValue = int(math.floor(byteValue / math.pow(2, 7 - bitIndex % 8))) % 2
+                roiColor := bitValue == 1 ? color.rgb(245, 245, 245) : color.rgb(12, 12, 12)
+            table.cell(roiLink, column, row, "", width=roiCellWidth, height=roiCellHeight, bgcolor=roiColor)
+if barstate.islast and not roiShow
+    table.clear(roiLink, 0, 0, 27, 17)
+// END ROI LIVE PANEL V1
+
+// BEGIN V6 DAILY AUDIT -- observational counters, not execution or PnL.
+bool auditAll = input.bool(true, "Audit all loaded bars (ignore dates)", group = "Replay audit")
+bool showDailyAudit = input.bool(false, "Show daily / Replay audit", group = "Replay audit")
+int auditFrom = input.time(timestamp("09 Nov 2026 00:00 +0200"), "Audit from", group = "Replay audit")
+int auditUntil = input.time(timestamp("13 Nov 2026 00:00 +0200"), "Audit until (exclusive)", group = "Replay audit")
+var array<int> auditDays = array.new_int()
+var array<int> auditCounts = array.new_int()
+var int auditFirst = na
+var int auditLast = na
+var int auditFirstLoaded = na
+var int auditBars = 0
+var int auditSignals = 0
+var int auditFingerprint = 0
+var string auditLastSignal = "None"
+var array<int> priorAuditTotals = array.new_int(7, 0)
+if barstate.isfirst
+    auditFirstLoaded := time
+if barstate.isconfirmed
+    array<int> totals = array.from(nz(htfShortCrosses) + nz(htfLongCrosses), nz(htfShortCreated) + nz(htfLongCreated), shortStats.admitted + longStats.admitted, shortStats.sweeps + longStats.sweeps, shortStats.retries + longStats.retries, totalLong, totalShort)
+    bool inAudit = auditAll or (time_close >= auditFrom and time_close < auditUntil)
+    if inAudit
+        int day = timestamp(panelTimezone, year(time_close, panelTimezone), month(time_close, panelTimezone), dayofmonth(time_close, panelTimezone), 0, 0)
+        int ix = array.indexof(auditDays, day)
+        if ix == -1
+            if array.size(auditDays) >= 10
+                array.shift(auditDays)
+                for k = 0 to 7
+                    array.shift(auditCounts)
+            array.push(auditDays, day)
+            for k = 0 to 7
+                array.push(auditCounts, 0)
+            ix := array.size(auditDays) - 1
+        array.set(auditCounts, ix * 8, array.get(auditCounts, ix * 8) + 1)
+        for k = 0 to 6
+            int delta = array.get(totals, k) - array.get(priorAuditTotals, k)
+            array.set(auditCounts, ix * 8 + k + 1, array.get(auditCounts, ix * 8 + k + 1) + math.max(0, delta))
+        auditBars += 1
+        auditFirst := na(auditFirst) ? time_close : auditFirst
+        auditLast := time_close
+        if longSignal or shortSignal
+            auditSignals += 1
+            // Stable rolling checksum of signal time/direction/SL/TP.
+            // Used for a Replay-vs-history consistency comparison, not security.
+            int eventValue = int(time_close / 60000) + (longSignal ? 1 : 2) + int(math.round(lastStop / syminfo.mintick)) * 3 + int(math.round(lastTarget / syminfo.mintick)) * 7
+            auditFingerprint := (auditFingerprint * 31 + eventValue) % 1000000007
+            auditLastSignal := lastSide + " " + str.format_time(time_close, "dd/MM HH:mm", panelTimezone)
+    priorAuditTotals := totals
+
+var table dailyAudit = table.new(position.top_left, 8, 16, bgcolor = color.rgb(25, 27, 32), border_width = 1)
+if barstate.islast and showDailyAudit
+    table.clear(dailyAudit, 0, 0, 7, 15)
+    array<string> headings = array.from("v6.1 | day", "1M bars", "BOS", "OBs", "Admitted", "Sweeps", "Retries", "L / S")
+    for k = 0 to 7
+        table.cell(dailyAudit, k, 0, array.get(headings, k), text_color = color.white, text_size = size.small)
+    if array.size(auditDays) > 0
+        for d = 0 to array.size(auditDays) - 1
+            table.cell(dailyAudit, 0, d + 1, str.format_time(array.get(auditDays, d), "dd/MM", panelTimezone), text_color = color.white, text_size = size.small)
+            for k = 0 to 4
+                table.cell(dailyAudit, k + 1, d + 1, str.tostring(array.get(auditCounts, d * 8 + k)), text_color = color.white, text_size = size.small)
+            table.cell(dailyAudit, 7, d + 1, str.tostring(array.get(auditCounts, d * 8 + 6)) + " / " + str.tostring(array.get(auditCounts, d * 8 + 7)), text_color = color.white, text_size = size.small)
+            table.cell(dailyAudit, 6, d + 1, str.tostring(array.get(auditCounts, d * 8 + 5)), text_color = color.white, text_size = size.small)
+    table.cell(dailyAudit, 0, 11, "First / last", text_color = color.silver, text_size = size.small)
+    table.cell(dailyAudit, 1, 11, na(auditFirst) ? "--" : str.format_time(auditFirst, "dd/MM HH:mm", panelTimezone), text_color = color.white, text_size = size.small)
+    table.cell(dailyAudit, 3, 11, na(auditLast) ? "--" : str.format_time(auditLast, "dd/MM HH:mm", panelTimezone), text_color = color.white, text_size = size.small)
+    table.cell(dailyAudit, 0, 12, "Bars / signals", text_color = color.silver, text_size = size.small)
+    table.cell(dailyAudit, 1, 12, str.tostring(auditBars) + " / " + str.tostring(auditSignals), text_color = color.white, text_size = size.small)
+    table.cell(dailyAudit, 3, 12, "Hash " + str.tostring(auditFingerprint), text_color = color.white, text_size = size.small)
+    table.cell(dailyAudit, 0, 13, "Last signal", text_color = color.silver, text_size = size.small)
+    table.cell(dailyAudit, 1, 13, auditLastSignal, text_color = color.white, text_size = size.small)
+    table.cell(dailyAudit, 0, 14, auditAll ? "ALL LOADED | from" : "DATES ONLY | from", text_color = color.silver, text_size = size.small)
+    table.cell(dailyAudit, 1, 14, str.format_time(auditFirstLoaded, "dd/MM HH:mm", panelTimezone), text_color = color.white, text_size = size.small)
+    table.cell(dailyAudit, 3, 14, "Signals, not fills / PnL", text_color = color.white, text_size = size.small)
+if barstate.islast and not showDailyAudit
+    table.clear(dailyAudit, 0, 0, 7, 15)
+plot(auditBars, "Audit closed 1M bars", display = display.data_window)
+plot(auditSignals, "Audit signal count", display = display.data_window)
+plot(auditFingerprint, "Audit signal checksum", display = display.data_window)
+// END V6 DAILY AUDIT
+
+string panelSize = input.string("Compact", "Process panel size", options = ["Compact", "Full"], group = "Display",
+     tooltip = "Compact shows both stages and the last signal. Hover a stage for its current blocker. Choose Full to use expanded rejection counters.")
+bool compactPanel = panelSize == "Compact"
+if barstate.isfirst and showPanel
+    if compactPanel
+        table.set_bgcolor(panel, color.new(color.rgb(25, 27, 32), 20))
+        table.merge_cells(panel, 1, 2, 2, 2)
+    else if showDiagnostics
+        table.merge_cells(panel, 1, 6, 2, 6)
+        table.merge_cells(panel, 1, 7, 2, 7)
+    else
+        table.merge_cells(panel, 1, 7, 2, 7)
+        table.merge_cells(panel, 1, 8, 2, 8)
+        table.merge_cells(panel, 1, 9, 2, 9)
+if barstate.islast and showPanel
+    Setup bearishView = viewPool(shortPool)
+    Setup bullishView = viewPool(longPool)
+    int latestClosedTime = barstate.isconfirmed ? time_close : time_close[1]
+    bool currentShort = enableShort and lastSide == "SHORT" and not na(lastSignalTime) and lastSignalTime == latestClosedTime
+    bool currentLong = enableLong and lastSide == "LONG" and not na(lastSignalTime) and lastSignalTime == latestClosedTime
+    color headerBg = color.rgb(42, 44, 50)
+    string headerSize = compactPanel ? size.tiny : size.small
+    table.cell(panel, 0, 0, compactPanel ? "OB 5M/1M" : "OB 5M/1M v6.1", text_color = color.white, bgcolor = headerBg, text_size = headerSize)
+    table.cell(panel, 1, 0, "SHORT", text_color = color.white, bgcolor = headerBg, text_size = headerSize)
+    table.cell(panel, 2, 0, "LONG", text_color = color.white, bgcolor = headerBg, text_size = headerSize)
+    if compactPanel
+        table.cell(panel, 0, 1, "Stage", text_color = color.silver, text_size = size.tiny)
+        table.cell(panel, 1, 1, processStage(bearishView, currentShort, enableShort), text_color = color.white, text_size = size.tiny,
+             tooltip = currentShort ? "Signal confirmed" : currentBlock(bearishView, shortStats, -1, shortWait5M, enableShort))
+        table.cell(panel, 2, 1, processStage(bullishView, currentLong, enableLong), text_color = color.white, text_size = size.tiny,
+             tooltip = currentLong ? "Signal confirmed" : currentBlock(bullishView, longStats, 1, longWait5M, enableLong))
+        string lastSignal = na(lastSignalTime) ? "None" : lastSide + " " + str.format_time(lastSignalTime, "dd/MM HH:mm", panelTimezone)
+        table.cell(panel, 0, 2, "Last signal", text_color = color.silver, text_size = size.tiny)
+        table.cell(panel, 1, 2, lastSignal, text_color = color.white, text_size = size.tiny, tooltip = "Most recent confirmed indicator signal | " + panelTimezone)
+    else if not showDiagnostics
+        string stages = "0: Need valid 5M BOS + OB; 1: Need confirmed 1M IDM; 2: Need liquidity sweep; 3: Need OB touch and closed directional rejection; 4: Signal confirmed. Best active candidate per side."
+        table.cell(panel, 0, 1, "Stage", text_color = color.silver, text_size = size.small, tooltip = stages)
+        table.cell(panel, 1, 1, processStage(bearishView, currentShort, enableShort), text_color = color.white, text_size = size.small, tooltip = stages)
+        table.cell(panel, 2, 1, processStage(bullishView, currentLong, enableLong), text_color = color.white, text_size = size.small, tooltip = stages)
+        table.cell(panel, 0, 2, "Next condition", text_color = color.silver, text_size = size.small, tooltip = "Price alone is not sufficient. Existing timing, OB touch, candle direction, stop and target rules still apply on a confirmed 1M close.")
+        table.cell(panel, 1, 2, compactNext(bearishView, currentShort, enableShort, -1, shortWait5M), text_color = color.white, text_size = size.small, tooltip = "Current closed-5M readiness. Active candidate: " + bearishView.reason + " | Last candidate: " + shortStats.lastReason)
+        table.cell(panel, 2, 2, compactNext(bullishView, currentLong, enableLong, 1, longWait5M), text_color = color.white, text_size = size.small, tooltip = "Current closed-5M readiness. Active candidate: " + bullishView.reason + " | Last candidate: " + longStats.lastReason)
+        table.cell(panel, 0, 3, "Last 5M check", text_color = color.silver, text_size = size.small, tooltip = "Outcome of the last BOS crossing per side, not necessarily the current blocker. Times use " + panelTimezone)
+        table.cell(panel, 1, 3, compactOutcome(htfShortCode, htfShortWhen), text_color = color.white, text_size = size.small, tooltip = auditSummary(htfShortCode, htfShortWhen))
+        table.cell(panel, 2, 3, compactOutcome(htfLongCode, htfLongWhen), text_color = color.white, text_size = size.small, tooltip = auditSummary(htfLongCode, htfLongWhen))
+        table.cell(panel, 0, 4, "Last 1M candidate", text_color = color.silver, text_size = size.small, tooltip = "Historical candidate outcome and time. It is separate from current 5M readiness.")
+        table.cell(panel, 1, 4, compactCandidate(shortStats), text_color = color.white, text_size = size.small, tooltip = shortStats.lastReason)
+        table.cell(panel, 2, 4, compactCandidate(longStats), text_color = color.white, text_size = size.small, tooltip = longStats.lastReason)
+        table.cell(panel, 0, 5, "Active OB / formed", text_color = color.silver, text_size = size.small)
+        table.cell(panel, 1, 5, activeZoneText(bearishView), text_color = color.white, text_size = size.small)
+        table.cell(panel, 2, 5, activeZoneText(bullishView), text_color = color.white, text_size = size.small)
+        table.cell(panel, 0, 6, "5M reference / known", text_color = color.silver, text_size = size.small, tooltip = "SHORT uses the confirmed LOW; LONG uses the confirmed HIGH. Lines and labels use this indicator's own levels.")
+        table.cell(panel, 1, 6, referenceText(-1), text_color = color.white, text_size = size.small)
+        table.cell(panel, 2, 6, referenceText(1), text_color = color.white, text_size = size.small)
+        table.cell(panel, 0, 7, "Last signal", text_color = color.silver, text_size = size.small)
+        table.cell(panel, 1, 7, na(lastSignalTime) ? "None" : lastSide + " " + str.format_time(lastSignalTime, "dd/MM HH:mm:ss", panelTimezone), text_color = color.white, text_size = size.small, tooltip = "Historical indicator signal, not confirmation of a bot order | " + panelTimezone)
+        table.cell(panel, 0, 8, "Closed 1M / 5M", text_color = color.silver, text_size = size.small)
+        table.cell(panel, 1, 8, (na(latestClosedTime) ? "-" : str.format_time(latestClosedTime, "HH:mm:ss", panelTimezone)) + " / " + (na(lastClosed5M) ? "-" : str.format_time(lastClosed5M, "HH:mm", panelTimezone)), text_color = color.white, text_size = size.small, tooltip = "Last confirmed closes. 5M context is processed at the first subsequent 1M close. " + panelTimezone)
+        table.cell(panel, 0, 9, "Structure profile", text_color = color.silver, text_size = size.small)
+        table.cell(panel, 1, 9, structureProfile + " | " + str.tostring(majorLen * 5) + " min confirmation", text_color = color.white, text_size = size.small)
+    else
+        table.cell(panel, 0, 1, "Best stage", text_color = color.silver, text_size = size.small)
+        table.cell(panel, 1, 1, processStage(bearishView, currentShort, enableShort), text_color = color.white, text_size = size.small)
+        table.cell(panel, 2, 1, processStage(bullishView, currentLong, enableLong), text_color = color.white, text_size = size.small)
+        table.cell(panel, 0, 2, "Waiting for", text_color = color.silver, text_size = size.small)
+        table.cell(panel, 1, 2, compactNext(bearishView, currentShort, enableShort, -1, shortWait5M), text_color = color.white, text_size = size.small, tooltip = auditSummary(htfShortCode, htfShortWhen) + " | Last 1M candidate: " + shortStats.lastReason)
+        table.cell(panel, 2, 2, compactNext(bullishView, currentLong, enableLong, 1, longWait5M), text_color = color.white, text_size = size.small, tooltip = auditSummary(htfLongCode, htfLongWhen) + " | Last 1M candidate: " + longStats.lastReason)
+        table.cell(panel, 0, 3, "Active OBs", text_color = color.silver, text_size = size.small)
+        table.cell(panel, 1, 3, str.tostring(array.size(shortPool)) + " / " + str.tostring(maxCandidates), text_color = color.white, text_size = size.small)
+        table.cell(panel, 2, 3, str.tostring(array.size(longPool)) + " / " + str.tostring(maxCandidates), text_color = color.white, text_size = size.small)
+        table.cell(panel, 0, 4, "Signals today", text_color = color.silver, text_size = size.small, tooltip = signalDay + " | " + panelTimezone + " | calendar date of confirmation")
+        table.cell(panel, 1, 4, str.tostring(todayShort), text_color = color.white, text_size = size.small)
+        table.cell(panel, 2, 4, str.tostring(todayLong), text_color = color.white, text_size = size.small)
+        table.cell(panel, 0, 5, "Total loaded", text_color = color.silver, text_size = size.small)
+        table.cell(panel, 1, 5, str.tostring(totalShort), text_color = color.white, text_size = size.small)
+        table.cell(panel, 2, 5, str.tostring(totalLong), text_color = color.white, text_size = size.small)
+        table.cell(panel, 0, 6, "Last signal", text_color = color.silver, text_size = size.small)
+        table.cell(panel, 1, 6, na(lastSignalTime) ? "None" : lastSide + " " + str.format_time(lastSignalTime, "dd/MM/yy HH:mm:ss", panelTimezone), text_color = color.white, text_size = size.small, tooltip = "Historical signal; not a new entry | " + panelTimezone)
+        table.cell(panel, 0, 7, "Closed 5M", text_color = color.silver, text_size = size.small)
+        table.cell(panel, 1, 7, na(lastClosed5M) ? "Warming up" : str.format_time(lastClosed5M, "dd/MM HH:mm:ss", panelTimezone), text_color = color.white, text_size = size.small)
+        table.cell(panel, 0, 8, "Rejected attempts", text_color = color.silver, text_size = size.small, tooltip = "Loaded-history rejected 1M attempts (including resets), not daily trades. Closed-5M formation rejections are separate in expanded diagnostics.")
+        table.cell(panel, 1, 8, str.tostring(filteredCount(shortStats)), text_color = color.white, text_size = size.small, tooltip = shortStats.lastReason)
+        table.cell(panel, 2, 8, str.tostring(filteredCount(longStats)), text_color = color.white, text_size = size.small, tooltip = longStats.lastReason)
+        if showDiagnostics
+            array<string> names = array.from("5M OBs received", "OBs admitted", "Sweeps detected", "Early / path", "Invalid / expired", "Target / reward", "Stop filter", "Dup OB / merged", "Capacity drops")
+            array<string> shorts = array.from(str.tostring(shortStats.received), str.tostring(shortStats.admitted), str.tostring(shortStats.sweeps), str.tostring(shortStats.early) + " / " + str.tostring(shortStats.sequence), str.tostring(shortStats.invalid) + " / " + str.tostring(shortStats.expired), str.tostring(shortStats.targetGone) + " / " + str.tostring(shortStats.reward), str.tostring(shortStats.risk), str.tostring(shortStats.duplicate) + " / " + str.tostring(shortStats.merged), str.tostring(shortStats.capacity))
+            array<string> longs = array.from(str.tostring(longStats.received), str.tostring(longStats.admitted), str.tostring(longStats.sweeps), str.tostring(longStats.early) + " / " + str.tostring(longStats.sequence), str.tostring(longStats.invalid) + " / " + str.tostring(longStats.expired), str.tostring(longStats.targetGone) + " / " + str.tostring(longStats.reward), str.tostring(longStats.risk), str.tostring(longStats.duplicate) + " / " + str.tostring(longStats.merged), str.tostring(longStats.capacity))
+            for row = 0 to 8
+                table.cell(panel, 0, row + 9, array.get(names, row), text_color = color.silver, text_size = size.small)
+                table.cell(panel, 1, row + 9, array.get(shorts, row), text_color = color.white, text_size = size.small)
+                table.cell(panel, 2, row + 9, array.get(longs, row), text_color = color.white, text_size = size.small)
+
+            // Keep HTF formation failures separate from 1M candidate failures.
+            array<string> htfNames = array.from("5M BOS crossings", "5M level reused", "5M leg rejected", "5M opposite missing", "5M departure rejected", "5M stop breached", "5M contexts formed", "5M last outcome")
+            array<string> htfShorts = array.from(str.tostring(htfShortCrosses), str.tostring(htfShortUsed), str.tostring(htfShortLeg), str.tostring(htfShortMissing), str.tostring(htfShortDeparture), str.tostring(htfShortStop), str.tostring(htfShortCreated), auditStamp(htfShortCode, htfShortWhen))
+            array<string> htfLongs = array.from(str.tostring(htfLongCrosses), str.tostring(htfLongUsed), str.tostring(htfLongLeg), str.tostring(htfLongMissing), str.tostring(htfLongDeparture), str.tostring(htfLongStop), str.tostring(htfLongCreated), auditStamp(htfLongCode, htfLongWhen))
+            for row = 0 to 7
+                table.cell(panel, 0, row + 18, array.get(htfNames, row), text_color = color.silver, text_size = size.small)
+                table.cell(panel, 1, row + 18, array.get(htfShorts, row), text_color = color.white, text_size = size.small, tooltip = auditSummary(htfShortCode, htfShortWhen))
+                table.cell(panel, 2, row + 18, array.get(htfLongs, row), text_color = color.white, text_size = size.small, tooltip = auditSummary(htfLongCode, htfLongWhen))
+            table.cell(panel, 0, 26, "Current 5M wait", text_color = color.white, text_size = size.small)
+            table.cell(panel, 1, 26, htfWaiting(shortWait5M, -1), text_color = color.white, text_size = size.small)
+            table.cell(panel, 2, 26, htfWaiting(longWait5M, 1), text_color = color.white, text_size = size.small)
+            table.cell(panel, 0, 27, "Reference / known", text_color = color.white, text_size = size.small)
+            table.cell(panel, 1, 27, referenceText(-1), text_color = color.white, text_size = size.small)
+            table.cell(panel, 2, 27, referenceText(1), text_color = color.white, text_size = size.small)
+            table.cell(panel, 0, 28, "Active OB / formed", text_color = color.white, text_size = size.small)
+            table.cell(panel, 1, 28, activeZoneText(bearishView), text_color = color.white, text_size = size.small)
+            table.cell(panel, 2, 28, activeZoneText(bullishView), text_color = color.white, text_size = size.small)
+            table.cell(panel, 0, 29, "Structure profile", text_color = color.white, text_size = size.small)
+            table.cell(panel, 1, 29, structureProfile, text_color = color.white, text_size = size.small)
+            table.cell(panel, 2, 29, str.tostring(majorLen * 5) + " min confirmation", text_color = color.white, text_size = size.small)
+
+// Detailed status rows in Full mode, with or without expanded diagnostics.
+if barstate.islast and showPanel and not compactPanel
+    Setup shortView = viewPool(shortPool)
+    Setup longView = viewPool(longPool)
+    int detailRow = showDiagnostics ? 30 : 10
+    table.cell(panel, 0, detailRow, "Current blocker", text_color = color.yellow, text_size = size.small)
+    table.cell(panel, 1, detailRow, currentBlock(shortView, shortStats, -1, shortWait5M, enableShort), text_color = color.white, text_size = size.tiny)
+    table.cell(panel, 2, detailRow, currentBlock(longView, longStats, 1, longWait5M, enableLong), text_color = color.white, text_size = size.tiny)
+    table.cell(panel, 0, detailRow+1, "Age / retry / touch", text_color = color.silver, text_size = size.small)
+    table.cell(panel, 1, detailRow+1, lifetimeText(shortView), text_color = color.white, text_size = size.tiny)
+    table.cell(panel, 2, detailRow+1, lifetimeText(longView), text_color = color.white, text_size = size.tiny)
+    table.cell(panel, 0, detailRow+2, "Source recheck / busy / closed", text_color = color.silver, text_size = size.tiny)
+    table.cell(panel, 1, detailRow+2, str.tostring(shortStats.rechecks)+" / "+str.tostring(shortStats.busySources)+" / "+str.tostring(shortStats.resolvedSources), text_color = color.white, text_size = size.small)
+    table.cell(panel, 2, detailRow+2, str.tostring(longStats.rechecks)+" / "+str.tostring(longStats.busySources)+" / "+str.tostring(longStats.resolvedSources), text_color = color.white, text_size = size.small)
+    if showDiagnostics
+        table.cell(panel, 0, 33, "Conflicting bars", text_color = color.silver, text_size = size.small)
+        table.cell(panel, 1, 33, str.tostring(conflictingBars), text_color = color.white, text_size = size.small)
+    int stagesRow = showDiagnostics ? 34 : 13
+    table.cell(panel, 0, stagesRow, "All active stages", text_color = color.silver, text_size = size.small)
+    table.cell(panel, 1, stagesRow, poolStages(shortPool), text_color = color.white, text_size = size.tiny)
+    table.cell(panel, 2, stagesRow, poolStages(longPool), text_color = color.white, text_size = size.tiny)

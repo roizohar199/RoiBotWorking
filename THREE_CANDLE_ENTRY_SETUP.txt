@@ -1,7 +1,7 @@
 Instant Breakout RSI & VWAP — כניסה אחרי 3 נרות שנייה
 ===================================================
 גרסה v1.0, נוצרה ב-6 בנובמבר 2026.
-קובץ: אינדיקטוריםTRADING VIEW/instant_breakout_rsi_vwap_1sec_3bars.pine
+קובץ: אינדיקטוריםTRADING VIEW/אסטרטגיות/instant_breakout_rsi_vwap_1sec_3bars.pine
 מיועד לגרף נרות רגילים של שנייה אחת בלבד.
 
 הכלל המדויק

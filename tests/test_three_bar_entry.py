@@ -5,7 +5,7 @@ import unittest
 from pine_scalar import ScalarPine
 
 
-SOURCE = (Path(__file__).resolve().parents[1] / "אינדיקטוריםTRADING VIEW" /
+SOURCE = (Path(__file__).resolve().parents[1] / "אינדיקטוריםTRADING VIEW" / "אסטרטגיות" /
           "instant_breakout_rsi_vwap_1sec_3bars.pine").read_text(encoding="utf-8")
 
 

@@ -1,0 +1,1327 @@
+//@version=6
+strategy("Q24L | U30 Paper Research",
+     overlay=true,
+     pyramiding=0,
+     initial_capital=50000,
+     currency=currency.USD,
+     default_qty_type=strategy.fixed,
+     default_qty_value=1,
+     margin_long=0.2,
+     margin_short=0.2,
+     commission_type=strategy.commission.cash_per_contract,
+     commission_value=1.55,
+     slippage=2,
+     process_orders_on_close=false,
+     calc_on_order_fills=false,
+     calc_on_every_tick=false,
+     max_labels_count=500,
+     max_boxes_count=100)
+
+const string botSecret = ""  // Network alerts disabled in the local Paper source.
+bool showEntrySignals = input.bool(true, "Show entry signals on chart")
+bool botChartSupported = chart.is_standard and timeframe.isminutes and timeframe.multiplier == 1 and
+     syminfo.root == "NQ" and syminfo.pointvalue == 20 and syminfo.mintick == 0.25
+
+botEntryAlert(string engine, bool isLong, int quantity, int stopTicks, int targetTicks) =>
+    if botChartSupported and barstate.isrealtime and barstate.isconfirmed and botSecret != "" and
+         quantity > 0 and stopTicks > 0 and targetTicks > 0
+        string direction = isLong ? "LONG" : "SHORT"
+        string signalId = "U30-FWD-v1-" + engine + "-" + syminfo.tickerid + "-" + str.tostring(time) + "-" + direction
+        string escapedSecret = str.replace_all(str.replace_all(botSecret, "\\", "\\\\"), '"', '\\"')
+        string payload = (
+             '{"secret":"' + escapedSecret + '","version":1,"strategy_id":"Q24L_KQUANT_U30","strategy_version":"U30-FWD-v1"' +
+             ',"signal_id":"' + signalId + '","side":"' + direction + '","symbol":"' + syminfo.ticker +
+             '","timestamp":' + str.tostring(timenow) + ',"bar_time":' + str.tostring(time) +
+             ',"contracts":' + str.tostring(quantity) +
+             ',"stop_distance_points":' + str.tostring(stopTicks * syminfo.mintick, format.mintick) +
+             ',"target_distance_points":' + str.tostring(targetTicks * syminfo.mintick, format.mintick) + '}')
+        alert(payload, alert.freq_once_per_bar_close)
+
+// Shared account admission and engine-owned realized state.
+string gMode = "Q24L only"
+bool gQOn = gMode != "KQuant only"
+bool gKOn = gMode != "Q24L only"
+bool gGuard = gMode == "G1" or gMode == "G2" or gMode == "G3"
+float gDailyBudget = gMode == "G1" ? 1250.0 : gMode == "G2" ? 1000.0 : 750.0
+float gQBuffer = gMode == "G1" ? 250.0 : gMode == "G2" ? 500.0 : 750.0
+float gKBuffer = gQBuffer + 250.0
+
+int gRawDay = year(time_tradingday, "UTC") * 10000 + month(time_tradingday, "UTC") * 100 + dayofmonth(time_tradingday, "UTC")
+int gDay = switch gRawDay
+    20251127 => 20251201
+    20251128 => 20251201
+    20251224 => 20251226
+    20260119 => 20260120
+    20260216 => 20260217
+    20260403 => 20260406
+    20260525 => 20260526
+    20260619 => 20260622
+    20260703 => 20260706
+    20260907 => 20260908
+    20261126 => 20261130
+    20261127 => 20261130
+    20261224 => 20261228
+    20270118 => 20270119
+    20270215 => 20270216
+    20270531 => 20270601
+    => gRawDay
+
+var int gRecorded = 0
+var array<int> qClosedIndices = array.new<int>()
+var float qAcceptedNet = 0.0
+var float gCash = 0.0
+var float gPeak = 0.0
+var float gDayStart = 0.0
+var float gDayLow = 0.0
+var int gRememberedDay = na
+var int gEvaluationDays = 0
+var bool gFilledDay = false
+var bool gPA = false
+var bool gTerminal = false
+
+gFloor(float peak, bool pa) =>
+    pa ? math.min(100.0, peak - 2500.0) : peak - 2500.0
+
+gProfit(int n) =>
+    (strategy.closedtrades.exit_price(n) - strategy.closedtrades.entry_price(n)) * strategy.closedtrades.size(n) * syminfo.pointvalue - strategy.closedtrades.commission(n)
+
+if barstate.isconfirmed and (na(gRememberedDay) or gDay != gRememberedDay)
+    if not gPA and not gTerminal
+        gEvaluationDays += gFilledDay ? 1 : 0
+        if gEvaluationDays >= 7 and gCash >= 3000.0
+            gPA := true
+            gCash := 0.0
+            gPeak := 0.0
+    gRememberedDay := gDay
+    gDayStart := gCash
+    gDayLow := gCash
+    gFilledDay := false
+
+if barstate.isconfirmed and strategy.closedtrades > gRecorded
+    for gIndex = gRecorded to strategy.closedtrades - 1
+        string gId = strategy.closedtrades.entry_id(gIndex)
+        float gNet = gProfit(gIndex)
+        if gId == "Long" or gId == "Short"
+            array.push(qClosedIndices, gIndex)
+            qAcceptedNet += gNet
+        // Apply a conservative runup-then-adverse order to the known fill extrema.
+        float gLow = gCash - math.max(1.55, math.abs(strategy.closedtrades.max_drawdown(gIndex)))
+        gPeak := math.max(gPeak, gCash + math.max(0.0, strategy.closedtrades.max_runup(gIndex)))
+        gDayLow := math.min(gDayLow, gLow, gCash + gNet)
+        gTerminal := gTerminal or gLow <= gFloor(gPeak, gPA)
+        gCash += gNet
+        gPeak := math.max(gPeak, gCash)
+        gTerminal := gTerminal or gCash <= gFloor(gPeak, gPA)
+        gFilledDay := true
+    gRecorded := strategy.closedtrades
+
+if barstate.isconfirmed and strategy.opentrades > 0
+    float gOpenLow = gCash - math.max(1.55, math.abs(strategy.opentrades.max_drawdown(0)))
+    gPeak := math.max(gPeak, gCash + math.max(0.0, strategy.opentrades.max_runup(0)))
+    gDayLow := math.min(gDayLow, gOpenLow)
+    gTerminal := gTerminal or gOpenLow <= gFloor(gPeak, gPA)
+
+int qClosedCount = array.size(qClosedIndices)
+string gOpenId = strategy.opentrades > 0 ? strategy.opentrades.entry_id(0) : ""
+float qPositionSize = gOpenId == "Long" or gOpenId == "Short" ? strategy.position_size : 0.0
+float qNetProfit = gMode == "Q24L only" ? strategy.netprofit : qAcceptedNet
+float gMaeLimit = gDayStart >= 5200.0 ? gDayStart * 0.5 : math.max(2500.0, gDayStart) * 0.3
+
+gAllows(float reservedLoss, float targetReserve, bool isKQuant) =>
+    float reserveAboveFloor = isKQuant ? gKBuffer : gQBuffer
+    float capPeak = isKQuant ? math.max(gPeak, gCash + targetReserve) : gPeak
+    float forecastFloor = gFloor(capPeak, gPA)
+    float realizedDayLoss = math.max(0.0, gDayStart - gCash)
+    not gGuard or (not gTerminal and gDayStart - gDayLow < gDailyBudget and
+         realizedDayLoss + reservedLoss <= gDailyBudget and gCash - forecastFloor - reservedLoss >= reserveAboveFloor and
+         (not gPA or reservedLoss <= gMaeLimit))
+
+string gPhaseTag = gPA ? "PA" : "EV"
+
+
+// ==========================================
+// 1. ORDER BLOCK SETTINGS
+// ==========================================
+groupOB = "01 - Order Block"
+
+pivotLeft = input.int(3, "Pivot Left", minval=1, group=groupOB)
+pivotRight = input.int(3, "Pivot Right", minval=1, group=groupOB)
+obLookback = input.int(15, "OB Lookback", minval=2, maxval=100, group=groupOB)
+minImpulse = input.float(0.5, "Minimum BOS Body / ATR", minval=0, step=0.1, group=groupOB)
+maxRetestBars = input.int(40, "Maximum Retest Bars", minval=1, group=groupOB)
+confirmationBars = input.int(5, "Confirmation Bars", minval=1, group=groupOB)
+
+// ==========================================
+// 2. RISK MANAGEMENT
+// ==========================================
+groupRisk = "02 - Apex Risk Management"
+
+const int contracts = 1
+const float tpPoints = 102.5
+const float slPoints = 20.0
+// Apply the same conservative low-profit Legacy PA cap to the whole experiment.
+const float riskBudget = 750.0
+reserveTicks = input.int(6, "Stop Slippage Reserve Ticks", minval=6, group=groupRisk)
+const float commissionSide = 1.55
+float morningOnlyBelowStops = input.float(0.0, "Morning only below this many planned stops of headroom (0 disables)", minval=0, step=0.25, group=groupRisk)
+float minimumMorningHeadroom = input.float(1500.0, "Minimum headroom for opening session in USD (0 disables)", minval=0.0, step=50, group=groupRisk)
+float maxAfternoonVwapDistance = input.float(11.0, "Maximum afternoon VWAP distance in ATR (0 disables)", minval=0.0, step=0.25, group=groupRisk)
+string lowHeadroomFilter = input.string("Five-bar trend", "Afternoon low-headroom filter", options=["Control", "Two-bar retest", "Five-bar trend", "Early afternoon", "Tighter VWAP", "Higher reclaim volume", "Two-bar trend", "Reduce path efficiency"], group=groupRisk)
+float lowHeadroomUsd = input.float(2500.0, "Stricter afternoon rules below this headroom", minval=0.0, step=50, group=groupRisk)
+float minimumAfternoonAtr = input.float(8.0, "Afternoon minimum ATR in NQ points", minval=0, step=0.5, group=groupRisk)
+float adverseFiveBarAtr = input.float(0.75, "Maximum adverse five-bar move in ATR", minval=0, step=0.05, group=groupRisk)
+int cutoffLeadMinutes = input.int(0, "Minimum minutes left at next bar entry", minval=0, group=groupRisk)
+string fedRestriction = input.string("Statement and minutes", "Scheduled Fed entry restriction", options=["Off", "Statement only", "Statement and minutes"], group=groupRisk)
+float fedRiskHeadroom = input.float(2600.0, "Apply Fed filter below this headroom", minval=0.0, step=100, group=groupRisk)
+
+const string monthlyTest = "Prior break in both sessions"
+bool testPriorBreak = monthlyTest == "Prior break in both sessions" or monthlyTest == "Prior break and retry" or
+     monthlyTest == "Prior break and afternoon" or monthlyTest == "Prior break and longer open" or
+     monthlyTest == "Prior break and early afternoon" or monthlyTest == "Prior break and zone width"
+bool testUnfilledRetry = monthlyTest == "Retry unfilled once" or monthlyTest == "Prior break and retry"
+bool testAfternoonReentry = monthlyTest == "Afternoon after opening win" or monthlyTest == "Prior break and afternoon"
+int afternoonStartMinute = monthlyTest == "Afternoon from 11:30" or monthlyTest == "Prior break and early afternoon" ? 11 * 60 + 30 : 12 * 60
+int openingEndMinute = monthlyTest == "Opening until 10" or monthlyTest == "Prior break and longer open" ? 10 * 60 : 9 * 60 + 45
+
+// Refuse an over-budget stop without changing the submitted bracket distance.
+int tpTicks = math.max(1, math.round(tpPoints / syminfo.mintick))
+int slTicks = math.max(1, math.round(slPoints / syminfo.mintick))
+float actualTP = tpTicks * syminfo.mintick
+float actualSL = slTicks * syminfo.mintick
+float tickValue = syminfo.mintick * syminfo.pointvalue
+float plannedRisk = contracts * ((slTicks + reserveTicks) * tickValue + 2.0 * commissionSide)
+bool expectedInstrument = syminfo.root == "NQ" and syminfo.pointvalue == 20 and syminfo.mintick == 0.25
+bool validTickDistances = math.abs(tpPoints - actualTP) < 0.000001 and math.abs(slPoints - actualSL) < 0.000001
+bool riskAllowed = expectedInstrument and validTickDistances and plannedRisk <= riskBudget + 0.000001
+
+// ==========================================
+// 3. FILTERS
+// ==========================================
+groupFilters = "03 - Filters"
+
+string retestRule = input.string("VWAP Context", "Retest confirmation test",
+     options=["VWAP Context", "Noon retest", "Opening confirmation", "Noon and opening",
+          "Noon with wide-bar guard", "Noon and opening with wide-bar guard"], group=groupFilters)
+string qualityMode = input.string("Opening and afternoon with reserve screen", "Entry quality test",
+     options=["VWAP Context", "Opening reclaim", "Afternoon reclaim", "Opening and afternoon", "Opening and afternoon with reserve screen"], group=groupFilters)
+string coverageMode = input.string("Scaled with participation", "Entry coverage mode",
+     options=["Entry Quality", "Midday participation", "Consistent midday filters", "Relative expansion", "Price-scaled ATR", "Scaled with participation"], group=groupFilters)
+string excursionMode = input.string("Strong reversal and cutoff", "Excursion review mode",
+     options=["Entry Coverage", "Directional alignment", "Cutoff participation", "Direction and cutoff", "Strong reversal and cutoff"], group=groupFilters)
+bool countSummer2021 = input.bool(false, "Count Summer 2021 data and entry gates", group=groupFilters)
+bool entryDiagnostics = input.bool(true, "Export entry features", group=groupFilters)
+
+useTrend = input.bool(true, "Use EMA Filter", group=groupFilters)
+emaLength = input.int(200, "EMA Length", minval=1, group=groupFilters)
+
+useVWAP = input.bool(false, "Use VWAP Filter", group=groupFilters)
+useVolume = input.bool(false, "Use Volume Filter", group=groupFilters)
+volumeMultiplier = input.float(1.2, "Volume Multiplier", minval=0.1, group=groupFilters)
+morningVolumeMin = input.float(2.10, "Opening relative volume minimum (09:30–09:45 NY)", minval=1.50, step=0.05, group=groupFilters)
+float afternoonAtrCeiling = input.float(0.0, "Afternoon ATR ceiling in points (0 disables)", minval=0.0, step=1.0, group=groupFilters)
+float openingExpansionMin = input.float(1.30, "Opening ATR relative to EMA60 (0 disables)", minval=0.0, step=0.05, group=groupFilters)
+int openingLossBrake = input.int(4, "Consecutive opening stops before pause (0 disables)", minval=0, group=groupFilters)
+int openingPauseDays = input.int(1, "Mornings to pause after streak", minval=1, group=groupFilters)
+int afternoonLossBrake = input.int(0, "Consecutive afternoon stops before pause (0 disables)", minval=0, group=groupFilters)
+int afternoonPauseDays = input.int(1, "Afternoons to pause after streak", minval=1, group=groupFilters)
+float maxAfternoonEfficiency = input.float(0.70, "Maximum 10-bar afternoon path efficiency", minval=0.1, maxval=1.0, step=0.05, group=groupFilters)
+float minOpeningAtr = input.float(10.0, "Minimum opening ATR in NQ points (0 disables)", minval=0, step=0.5, group=groupFilters)
+
+useSession = input.bool(true, "Use NY Session", group=groupFilters)
+tradeSession = input.session("0930-1600", "Trading Session", group=groupFilters)
+sessionTimezone = input.string("America/New_York", "Timezone", group=groupFilters)
+
+useCandleStrength = input.bool(true, "Strong Confirmation", group=groupFilters)
+minBodyRatio = input.float(0.40, "Minimum Body Ratio", minval=0.05, maxval=1, step=0.05, group=groupFilters)
+
+// ==========================================
+// 4. VISUAL
+// ==========================================
+groupVisual = "04 - Visual"
+
+showBlocks = input.bool(false, "Show Order Blocks", group=groupVisual)
+showSignals = input.bool(true, "Show Numbered Signals", group=groupVisual)
+showEMA = input.bool(true, "Show EMA", group=groupVisual)
+showTargets = input.bool(true, "Show TP SL", group=groupVisual)
+showTable = input.bool(false, "Show Statistics", group=groupVisual)
+
+longColor = input.color(color.yellow, "LONG", group=groupVisual)
+shortColor = input.color(color.purple, "SHORT", group=groupVisual)
+signalDistance = input.float(0.4, "Signal Distance ATR", minval=0.1, step=0.1, group=groupVisual)
+
+// ==========================================
+// 5. INDICATORS
+// ==========================================
+atr = ta.atr(14)
+emaTrend = ta.ema(close, emaLength)
+vwapValue = ta.vwap(hlc3)
+volumeAverage = ta.sma(volume, 20)
+
+candleRange = math.max(high - low, syminfo.mintick)
+bodyRatio = math.abs(close - open) / candleRange
+
+inSession = not na(time(timeframe.period, tradeSession, sessionTimezone))
+
+longTrendOK = not useTrend or close > emaTrend
+shortTrendOK = not useTrend or close < emaTrend
+
+longVWAPOK = not useVWAP or close > vwapValue
+shortVWAPOK = not useVWAP or close < vwapValue
+
+volumeOK = not useVolume or (not na(volumeAverage) and volume > volumeAverage * volumeMultiplier)
+sessionOK = not useSession or inSession
+
+// ==========================================
+// 6. CONFIRMED MARKET STRUCTURE
+// ==========================================
+pivotHigh = ta.pivothigh(high, pivotLeft, pivotRight)
+pivotLow = ta.pivotlow(low, pivotLeft, pivotRight)
+
+var float lastSwingHigh = na
+var float lastSwingLow = na
+
+var int highPivotIndex = na
+var int lowPivotIndex = na
+
+var int brokenHighPivot = na
+var int brokenLowPivot = na
+
+if barstate.isconfirmed
+    if not na(pivotHigh)
+        lastSwingHigh := pivotHigh
+        highPivotIndex := bar_index - pivotRight
+
+    if not na(pivotLow)
+        lastSwingLow := pivotLow
+        lowPivotIndex := bar_index - pivotRight
+
+// ==========================================
+// 7. BREAK OF STRUCTURE
+// ==========================================
+bullBOS = barstate.isconfirmed and not na(lastSwingHigh) and not na(highPivotIndex) and close > lastSwingHigh and close > open and close - open >= atr * minImpulse and (na(brokenHighPivot) or brokenHighPivot != highPivotIndex)
+
+bearBOS = barstate.isconfirmed and not na(lastSwingLow) and not na(lowPivotIndex) and close < lastSwingLow and close < open and open - close >= atr * minImpulse and (na(brokenLowPivot) or brokenLowPivot != lowPivotIndex)
+
+// ==========================================
+// 8. ORDER BLOCK STORAGE
+// ==========================================
+var float bullTop = na
+var float bullBottom = na
+var int bullCreated = na
+var int bullTouchBar = na
+var bool bullActive = false
+var box bullBox = na
+
+var float bearTop = na
+var float bearBottom = na
+var int bearCreated = na
+var int bearTouchBar = na
+var bool bearActive = false
+var box bearBox = na
+
+// ==========================================
+// 9. BULLISH ORDER BLOCK
+// ==========================================
+if bullBOS
+    brokenHighPivot := highPivotIndex
+
+    int foundBull = na
+
+    for i = 1 to obLookback
+        if na(foundBull) and not na(open[i]) and close[i] < open[i]
+            foundBull := i
+
+    if not na(foundBull)
+        bullTop := high[foundBull]
+        bullBottom := low[foundBull]
+        bullCreated := bar_index
+        bullTouchBar := na
+        bullActive := true
+
+        if not na(bullBox)
+            box.delete(bullBox)
+
+        bullBox := na
+
+        if showBlocks
+            bullBox := box.new(
+                 bar_index - foundBull,
+                 bullTop,
+                 bar_index + 1,
+                 bullBottom,
+                 xloc=xloc.bar_index,
+                 extend=extend.right,
+                 border_color=color.new(color.green, 20),
+                 bgcolor=color.new(color.green, 87))
+
+// ==========================================
+// 10. BEARISH ORDER BLOCK
+// ==========================================
+if bearBOS
+    brokenLowPivot := lowPivotIndex
+
+    int foundBear = na
+
+    for i = 1 to obLookback
+        if na(foundBear) and not na(open[i]) and close[i] > open[i]
+            foundBear := i
+
+    if not na(foundBear)
+        bearTop := high[foundBear]
+        bearBottom := low[foundBear]
+        bearCreated := bar_index
+        bearTouchBar := na
+        bearActive := true
+
+        if not na(bearBox)
+            box.delete(bearBox)
+
+        bearBox := na
+
+        if showBlocks
+            bearBox := box.new(
+                 bar_index - foundBear,
+                 bearTop,
+                 bar_index + 1,
+                 bearBottom,
+                 xloc=xloc.bar_index,
+                 extend=extend.right,
+                 border_color=color.new(color.red, 20),
+                 bgcolor=color.new(color.red, 87))
+
+// ==========================================
+// 11. RETEST STATE MANAGEMENT
+// ==========================================
+bool hadBull = bullActive
+bool hadBear = bearActive
+
+if barstate.isconfirmed
+    if bullActive
+        if bar_index - bullCreated > maxRetestBars or close < bullBottom
+            bullActive := false
+        else if na(bullTouchBar) and bar_index > bullCreated and low <= bullTop and high >= bullBottom
+            bullTouchBar := bar_index
+
+    if bearActive
+        if bar_index - bearCreated > maxRetestBars or close > bearTop
+            bearActive := false
+        else if na(bearTouchBar) and bar_index > bearCreated and high >= bearBottom and low <= bearTop
+            bearTouchBar := bar_index
+
+if bullActive and not na(bullTouchBar) and bar_index - bullTouchBar > confirmationBars
+    bullActive := false
+
+if bearActive and not na(bearTouchBar) and bar_index - bearTouchBar > confirmationBars
+    bearActive := false
+
+// ==========================================
+// 12. CONFIRMATION
+// ==========================================
+strongBull = close > open and (not useCandleStrength or bodyRatio >= minBodyRatio)
+strongBear = close < open and (not useCandleStrength or bodyRatio >= minBodyRatio)
+
+bullConfirm = bullActive and not na(bullTouchBar) and bar_index > bullTouchBar and strongBull and close > bullTop
+
+bearConfirm = bearActive and not na(bearTouchBar) and bar_index > bearTouchBar and strongBear and close < bearBottom
+
+// ==========================================
+// 13. ENTRY CONDITIONS
+// ==========================================
+// One-minute NQ research calendar, May 6, 2025 through November 12, 2026.
+// CME equity index holiday schedule (Central times converted to New York):
+// https://support.ninjatrader.com/eu/s/article/2026-Holiday-Trading-Hours?language=en_US
+// Apex Legacy: https://apextraderfunding.com/help-center/evaluation-accounts-ea/legacy-evaluation-rules/
+// Orders are still filled by the next available tick. Verify exported exit times.
+const string apexTimezone = "America/New_York"
+int apexDate = year(time_close, apexTimezone) * 10000 + month(time_close, apexTimezone) * 100 + dayofmonth(time_close, apexTimezone)
+int apexCloseMinute = hour(time_close, apexTimezone) * 60 + minute(time_close, apexTimezone)
+// Enable only the two predeclared validation windows in this research copy.
+bool holdout2023 = apexDate >= 20231116 and apexDate <= 20231229
+bool holdout2024 = apexDate >= 20240102 and apexDate <= 20240814
+// This window was specified before validation on the September NQ contract.
+bool september2023Validation = apexDate >= 20230705 and apexDate <= 20230908
+bool spring2023Validation = apexDate >= 20230320 and apexDate <= 20230609
+bool winter2023Validation = apexDate >= 20230103 and apexDate <= 20230310
+bool autumn2023Validation = apexDate >= 20231002 and apexDate <= 20231110
+bool summer2022Validation = apexDate >= 20220705 and apexDate <= 20220909
+bool autumn2022Validation = apexDate >= 20221003 and apexDate <= 20221118
+bool september2023GapValidation = apexDate >= 20230918 and apexDate <= 20230929
+bool winter2022Paired = apexDate >= 20220103 and apexDate <= 20220311
+bool spring2022Paired = apexDate >= 20220321 and apexDate <= 20220610
+bool summer2021Validation = apexDate >= 20210706 and apexDate <= 20210910
+bool autumn2021Validation = apexDate >= 20210920 and apexDate <= 20211210
+bool spring2021ExcursionValidation = apexDate >= 20210322 and apexDate <= 20210611
+bool winter2021ExcursionValidation = apexDate >= 20210104 and apexDate <= 20210312
+bool winter2020DrawdownValidation = apexDate >= 20200106 and apexDate <= 20200313
+bool spring2020MonthlyValidation = apexDate >= 20200413 and apexDate <= 20200612
+bool summer2020BracketValidation = apexDate >= 20200706 and apexDate <= 20200911
+bool apexCalendarKnown = (apexDate >= 20261118 and apexDate <= 20270617) or (apexDate >= 20250506 and apexDate <= 20261112) or holdout2023 or holdout2024 or
+     september2023Validation or spring2023Validation or winter2023Validation or autumn2023Validation or autumn2022Validation or
+     summer2022Validation or september2023GapValidation or winter2022Paired or spring2022Paired or summer2021Validation or autumn2021Validation or spring2021ExcursionValidation or winter2021ExcursionValidation or summer2020BracketValidation or spring2020MonthlyValidation or winter2020DrawdownValidation
+bool apexOneMinute = timeframe.isminutes and timeframe.multiplier == 1
+int apexFlattenMinute = switch apexDate
+    // Conservative exclusions common to both holdout arms.
+    20230116 => 0
+    20230220 => 0
+    20230407 => 0
+    20230529 => 0
+    20230904 => 0
+    20231123 => 0
+    20231124 => 0
+    20231225 => 0
+    20240115 => 0
+    20240219 => 0
+    20240329 => 0
+    20240527 => 0
+    20240619 => 0
+    20240703 => 0
+    20240704 => 0
+    // Skip these special sessions for the historical reference comparison.
+    20250526 => 0
+    20250619 => 0
+    20250703 => 0
+    20250704 => 0
+    20250901 => 0
+    20251127 => 777
+    20251128 => 792
+    20251224 => 792
+    20251225 => 0
+    20200120 => 0
+    20200217 => 0
+    20200303 => 0
+    20200525 => 0
+    20200907 => 0
+    20210118 => 0
+    20210215 => 0
+    20210402 => 0
+    20210531 => 0
+    20210906 => 0
+    20211125 => 0
+    20211126 => 0
+    20220117 => 0
+    20220221 => 0
+    20220415 => 0
+    20220530 => 0
+    20220905 => 0
+    20260101 => 0
+    20260119 => 777
+    20260216 => 777
+    20260403 => 552
+    20260525 => 777
+    20260619 => 777
+    20260703 => 777
+    20260907 => 777
+    20261126 => 777
+    20261127 => 792
+    20261224 => 792
+    20261225 => 0
+    20270101 => 0
+    20270118 => 777
+    20270215 => 777
+    20270326 => 0
+    20270531 => 777
+    => 15 * 60 + 57
+bool apexCanEnter = apexCalendarKnown and apexOneMinute and apexCloseMinute < apexFlattenMinute
+
+float fixedStopPoints = actualSL
+float fixedTargetPoints = actualTP
+// Legacy PA audit assumes a fresh account, one contract and no withdrawals.
+// With at most one open trade, closed-trade runup retains its live peak for the next entry.
+var float apexPeakProfit = 0.0
+var float apexPriorTradeNet = 0.0
+var int apexRecordedTrades = 0
+if barstate.isconfirmed and qClosedCount > apexRecordedTrades
+    for tradeIndex = apexRecordedTrades to qClosedCount - 1
+        float grossRunup = strategy.closedtrades.max_runup(array.get(qClosedIndices, tradeIndex)) + 1.55
+        apexPeakProfit := math.max(apexPeakProfit, apexPriorTradeNet + math.max(grossRunup, 0.0))
+        // Use netprofit for the cumulative amount. Pyramiding is disabled.
+        apexPriorTradeNet := qNetProfit
+    apexPeakProfit := math.max(apexPeakProfit, qNetProfit)
+    apexRecordedTrades := qClosedCount
+float plannedLossUsd = plannedRisk
+float bestBeforeTargetUsd = fixedTargetPoints * syminfo.pointvalue
+float futurePeak = math.max(apexPeakProfit, qNetProfit + bestBeforeTargetUsd)
+float conservativeFloor = math.min(100.0, futurePeak - 2500.0)
+// $750 is the conservative open-loss allowance for the low-profit phase.
+// Include a pre-entry fill reserve, and avoid relying on a favorable tick order.
+bool apexRiskBudgetOK = plannedLossUsd <= 750.0 and fixedStopPoints <= 5 * fixedTargetPoints and
+     qNetProfit - plannedLossUsd > conservativeFloor
+
+flat = qPositionSize == 0
+
+baseLongSignal = barstate.isconfirmed and flat and riskAllowed and apexRiskBudgetOK and bullConfirm and longTrendOK and longVWAPOK and volumeOK and sessionOK
+baseShortSignal = barstate.isconfirmed and flat and riskAllowed and apexRiskBudgetOK and bearConfirm and shortTrendOK and shortVWAPOK and volumeOK and sessionOK and not baseLongSignal
+float priorVolumeAverage = ta.sma(volume[1], 20)
+float reclaimRelativeVolume = priorVolumeAverage > 0 ? volume / priorVolumeAverage : na
+var int lastAttemptDate = na
+var int submissionsToday = 0
+var bool firstOrderExpired = false
+var bool firstOpeningWon = false
+bool firstAttemptAvailable = na(lastAttemptDate) or lastAttemptDate != apexDate
+if firstAttemptAvailable
+    submissionsToday := 0
+    firstOrderExpired := false
+    firstOpeningWon := false
+// Measure the raw signal range separately from the existing real-body filter.
+float confirmationRange = high - low
+bool followUpLongOK = confirmationRange > 0 and close >= high - 0.25 * confirmationRange
+bool followUpShortOK = confirmationRange > 0 and close <= low + 0.25 * confirmationRange
+// Build the regular-session reference only after an observed 09:30 opening bar.
+int rthOpenMinute = hour(time, apexTimezone) * 60 + minute(time, apexTimezone)
+bool morningSignal = rthOpenMinute < openingEndMinute
+float markedFloor = math.min(100.0, apexPeakProfit - 2500.0)
+float entryHeadroom = qNetProfit - markedFloor
+bool headroomSessionOK = morningSignal ? (minimumMorningHeadroom == 0.0 or entryHeadroom >= minimumMorningHeadroom) :
+     (morningOnlyBelowStops == 0.0 or entryHeadroom >= morningOnlyBelowStops * plannedLossUsd)
+
+var int morningSessionNumber = 0
+var int openingStopStreak = 0
+var int pausedMorningThrough = -1
+var int afternoonStopStreak = 0
+var int pausedAfternoonThrough = -1
+var int recordedClosedTrades = 0
+var bool submittedInMorning = false
+if barstate.isconfirmed and apexCanEnter and rthOpenMinute == 9 * 60 + 30
+    morningSessionNumber += 1
+if qClosedCount > recordedClosedTrades
+    int tradeIndex = qClosedCount - 1
+    if testAfternoonReentry and lastAttemptDate == apexDate and submissionsToday == 1 and submittedInMorning
+        firstOpeningWon := strategy.closedtrades.profit(array.get(qClosedIndices, tradeIndex)) > 0
+    bool hitInitialStop = strategy.closedtrades.profit(array.get(qClosedIndices, tradeIndex)) <= -0.95 * actualSL * syminfo.pointvalue * contracts
+    if submittedInMorning and openingLossBrake > 0
+        openingStopStreak := hitInitialStop ? openingStopStreak + 1 : 0
+        if openingStopStreak >= openingLossBrake
+            pausedMorningThrough := morningSessionNumber + openingPauseDays
+            openingStopStreak := 0
+    else if not submittedInMorning and afternoonLossBrake > 0
+        afternoonStopStreak := hitInitialStop ? afternoonStopStreak + 1 : 0
+        if afternoonStopStreak >= afternoonLossBrake
+            pausedAfternoonThrough := morningSessionNumber + afternoonPauseDays
+            afternoonStopStreak := 0
+    recordedClosedTrades := qClosedCount
+bool openingBrakeOK = not morningSignal or openingLossBrake == 0 or morningSessionNumber > pausedMorningThrough
+bool afternoonBrakeOK = morningSignal or afternoonLossBrake == 0 or morningSessionNumber > pausedAfternoonThrough
+bool reclaimVolumeOK = reclaimRelativeVolume >= (morningSignal ? morningVolumeMin : 1.50)
+bool afternoonVolatilityOK = morningSignal or afternoonAtrCeiling == 0.0 or atr <= afternoonAtrCeiling
+float openingAtrBaseline = ta.ema(atr, 60)
+bool openingVolatilityOK = not morningSignal or (atr >= minOpeningAtr and
+     (openingExpansionMin == 0.0 or atr >= openingExpansionMin * openingAtrBaseline))
+float path10 = math.sum(math.abs(ta.change(close)), 10)
+bool afternoonPathOK = morningSignal or maxAfternoonEfficiency == 1.0 or path10 <= 0 or
+     math.abs(close - close[10]) / path10 <= maxAfternoonEfficiency
+bool inVwapSession = apexOneMinute and rthOpenMinute >= 9 * 60 + 30 and rthOpenMinute < 16 * 60
+var int rthVwapDate = na
+var float rthPriceVolume = 0.0
+var float rthVolume = 0.0
+
+if barstate.isconfirmed and inVwapSession
+    if rthOpenMinute == 9 * 60 + 30
+        rthVwapDate := apexDate
+        rthPriceVolume := 0.0
+        rthVolume := 0.0
+    if rthVwapDate == apexDate and not na(volume) and volume > 0
+        rthPriceVolume += hlc3 * volume
+        rthVolume += volume
+
+float rthVwap = inVwapSession and rthVwapDate == apexDate and rthVolume > 0 ? rthPriceVolume / rthVolume : na
+bool vwapLongOK = not na(rthVwap) and close > rthVwap
+bool vwapShortOK = not na(rthVwap) and close < rthVwap
+bool afternoonVwapDistanceOK = morningSignal or maxAfternoonVwapDistance == 0.0 or math.abs(close - rthVwap) <= maxAfternoonVwapDistance * atr
+bool inclusiveMiddayHeadroom = coverageMode == "Consistent midday filters" or coverageMode == "Relative expansion"
+bool lowHeadroom = not morningSignal and
+     (entryHeadroom < lowHeadroomUsd or (inclusiveMiddayHeadroom and entryHeadroom == lowHeadroomUsd))
+// Historical and published/provisional forward Federal Reserve calendar dates.
+bool fedStatementDate = switch apexDate
+    20200129 => true
+    20200429 => true
+    20200610 => true
+    20200729 => true
+    20210127 => true
+    20210428 => true
+    20210728 => true
+    20210922 => true
+    20211103 => true
+    20220126 => true
+    20220504 => true
+    20220727 => true
+    20221102 => true
+    20230201 => true
+    20230322 => true
+    20230503 => true
+    20230614 => true
+    20230726 => true
+    20230920 => true
+    20231101 => true
+    20231213 => true
+    20240131 => true
+    20240320 => true
+    20240501 => true
+    20240612 => true
+    20240731 => true
+    20240918 => true
+    20241107 => true
+    20241218 => true
+    20250129 => true
+    20250319 => true
+    20250507 => true
+    20250618 => true
+    20250730 => true
+    20250917 => true
+    20251029 => true
+    20251210 => true
+    20260128 => true
+    20260318 => true
+    20260429 => true
+    20260617 => true
+    20260729 => true
+    20260916 => true
+    20261028 => true
+    20261209 => true
+    20270127 => true
+    20270317 => true
+    20270428 => true
+    20270609 => true
+    => false
+bool fedMinutesDate = switch apexDate
+    20200219 => true
+    20200520 => true
+    20200819 => true
+    20210106 => true
+    20210217 => true
+    20210407 => true
+    20210519 => true
+    20210707 => true
+    20210818 => true
+    20211013 => true
+    20211124 => true
+    20220105 => true
+    20220216 => true
+    20220406 => true
+    20220525 => true
+    20220706 => true
+    20220817 => true
+    20221012 => true
+    20230104 => true
+    20230222 => true
+    20230412 => true
+    20230524 => true
+    20230705 => true
+    20230816 => true
+    20231011 => true
+    20231121 => true
+    20240103 => true
+    20240221 => true
+    20240410 => true
+    20240522 => true
+    20240703 => true
+    20240821 => true
+    20241009 => true
+    20241126 => true
+    20250108 => true
+    20250219 => true
+    20250409 => true
+    20250528 => true
+    20250709 => true
+    20250820 => true
+    20251008 => true
+    20251119 => true
+    20251230 => true
+    20260218 => true
+    20260408 => true
+    20260520 => true
+    20260708 => true
+    20260819 => true
+    20261007 => true
+    20261118 => true
+    20261230 => true
+    20270217 => true
+    20270407 => true
+    20270519 => true
+    => false
+bool fedEventDate = fedRestriction != "Off" and (fedStatementDate or
+     (fedRestriction == "Statement and minutes" and fedMinutesDate))
+bool fedEntryOK = not fedEventDate or entryHeadroom >= fedRiskHeadroom or
+     apexCloseMinute < 13 * 60 + 55 or apexCloseMinute >= 15 * 60
+// Express the existing entry ATR floor relative to the index level in older price regimes.
+bool scaledAtr = coverageMode == "Price-scaled ATR" or coverageMode == "Scaled with participation"
+float effectiveAfternoonAtr = scaledAtr ? math.min(minimumAfternoonAtr, close * 0.00035) : minimumAfternoonAtr
+bool startupAtrGate = coverageMode == "Scaled with participation" and not morningSignal and entryHeadroom == lowHeadroomUsd
+bool afternoonRangeOK = not (lowHeadroom or startupAtrGate) or atr >= effectiveAfternoonAtr
+bool cutoffLeadOK = apexFlattenMinute - apexCloseMinute >= cutoffLeadMinutes
+bool commonLowHeadroomOK = switch lowHeadroomFilter
+    "Early afternoon" => rthOpenMinute < 14 * 60
+    "Tighter VWAP" => math.abs(close - rthVwap) <= 8.0 * atr
+    "Higher reclaim volume" => reclaimRelativeVolume >= 2.0
+    "Reduce path efficiency" => path10 <= 0 or math.abs(close - close[10]) / path10 <= 0.50
+    => true
+bool longSelectiveSignal = switch lowHeadroomFilter
+    "Two-bar retest" => bar_index - bullTouchBar >= 2
+    "Five-bar trend" => close - close[5] >= -adverseFiveBarAtr * atr
+    "Two-bar trend" => close >= close[2]
+    => true
+bool shortSelectiveSignal = switch lowHeadroomFilter
+    "Two-bar retest" => bar_index - bearTouchBar >= 2
+    "Five-bar trend" => close[5] - close >= -adverseFiveBarAtr * atr
+    "Two-bar trend" => close <= close[2]
+    => true
+bool longLowHeadroomOK = not lowHeadroom or (commonLowHeadroomOK and longSelectiveSignal)
+bool shortLowHeadroomOK = not lowHeadroom or (commonLowHeadroomOK and shortSelectiveSignal)
+// Apply the split to the New York signal bar open, matching the base session input.
+bool splitSessionOK = (rthOpenMinute >= 9 * 60 + 30 and morningSignal) or (rthOpenMinute >= afternoonStartMinute and rthOpenMinute < 16 * 60)
+// Entry features use the fully closed signal bar. The order is eligible next bar.
+float longMove5 = (close - close[5]) / atr
+float longMove15 = (close - close[15]) / atr
+float longMove30 = (close - close[30]) / atr
+float atrRelativeToHour = atr / openingAtrBaseline
+float reclaimRangeAtr = confirmationRange / atr
+float reclaimBodyAtr = math.abs(close - open) / atr
+float longPriorExtremeGap = (high[1] - close) / atr
+float shortPriorExtremeGap = (close - low[1]) / atr
+float trendPathEfficiency = path10 > 0 ? math.abs(close - close[10]) / path10 : 0.0
+float recentHigh = ta.highest(high, 15)
+float recentLow = ta.lowest(low, 15)
+float longRangePosition = recentHigh > recentLow ? (close - recentLow) / (recentHigh - recentLow) : 0.5
+float longZoneReclaim = (close - bullTop) / atr
+float shortZoneReclaim = (bearBottom - close) / atr
+float longZoneRisk = close - bullBottom
+float shortZoneRisk = bearTop - close
+
+// A retest has five bars to confirm. At noon, a delayed reclaim needs renewed volatility.
+bool useWideBarGuard = retestRule == "Noon with wide-bar guard" or retestRule == "Noon and opening with wide-bar guard"
+bool useNoonRetest = useWideBarGuard or retestRule == "Noon retest" or retestRule == "Noon and opening"
+bool filterStaleNoonRetest = useNoonRetest and rthOpenMinute >= afternoonStartMinute and apexCloseMinute < 14 * 60 and
+     entryHeadroom <= 2500.0 and atrRelativeToHour < 1.0
+bool longNoonRetestOK = not filterStaleNoonRetest or bar_index - bullTouchBar < 4
+bool shortNoonRetestOK = not filterStaleNoonRetest or bar_index - bearTouchBar < 4
+
+// At the open, require a close near the preceding directional extreme when cushion is low.
+bool useOpeningConfirmation = retestRule == "Opening confirmation" or retestRule == "Noon and opening" or
+     retestRule == "Noon and opening with wide-bar guard"
+bool filterOpeningConfirmation = useOpeningConfirmation and morningSignal and entryHeadroom < 2500.0
+bool longPriorBarOK = not filterOpeningConfirmation or longPriorExtremeGap <= 0.5
+bool shortPriorBarOK = not filterOpeningConfirmation or shortPriorExtremeGap <= 0.5
+
+// Screen extensions away from VWAP before entry. Bracket distances stay fixed.
+float vwapDistanceAtr = math.abs(close - rthVwap) / atr
+// During weak volatility expansion, keep the existing wide-bar guard through the full initial cushion.
+bool earlyWideHeadroom = entryHeadroom < 1800.0 or
+     (useWideBarGuard and entryHeadroom <= 2500.0 and atrRelativeToHour < 1.0)
+bool earlyWideSignal = splitSessionOK and not morningSignal and apexCloseMinute < 14 * 60 and
+     earlyWideHeadroom and confirmationRange > actualSL and vwapDistanceAtr > 4.0
+bool lateStretchedSignal = apexCloseMinute >= 14 * 60 and apexFlattenMinute - apexCloseMinute >= 15 and
+     entryHeadroom < 2200.0 and vwapDistanceAtr > 6.0
+bool longContextOK = not earlyWideSignal and (not lateStretchedSignal or longMove5 >= 1.5)
+bool shortContextOK = not earlyWideSignal and (not lateStretchedSignal or -longMove5 >= 1.5)
+
+// On a thin account cushion, require confirmation quality at the entry bar close.
+bool testReserveScreen = qualityMode == "Opening and afternoon with reserve screen"
+bool testOpeningQuality = testReserveScreen or qualityMode == "Opening reclaim" or qualityMode == "Opening and afternoon"
+bool testAfternoonQuality = testReserveScreen or qualityMode == "Afternoon reclaim" or qualityMode == "Opening and afternoon"
+bool thinCushion = entryHeadroom <= 2500.0
+bool oversizedOpening = testOpeningQuality and morningSignal and thinCushion and confirmationRange >= 1.5 * actualSL
+bool openingBodyStrong = math.abs(close - open) >= 0.5 * confirmationRange
+bool longOpeningQualityOK = not oversizedOpening or (openingBodyStrong and longMove30 > 0)
+bool shortOpeningQualityOK = not oversizedOpening or (openingBodyStrong and longMove30 < 0)
+bool quietAfternoon = testAfternoonQuality and rthOpenMinute >= afternoonStartMinute and thinCushion and atrRelativeToHour < 1.0
+bool stalledAtVwap = quietAfternoon and atrRelativeToHour < 0.90 and vwapDistanceAtr <= 0.5
+bool longAfternoonQualityOK = not quietAfternoon or (not stalledAtVwap and bar_index - bullTouchBar < 4)
+bool shortAfternoonQualityOK = not quietAfternoon or (not stalledAtVwap and bar_index - bearTouchBar < 4)
+
+// When less than two reserved stops remain, avoid noisy midday entries.
+bool middayReserveOK = not testReserveScreen or rthOpenMinute < afternoonStartMinute or apexCloseMinute >= 14 * 60 or
+     entryHeadroom > 2.0 * plannedLossUsd or atr <= 0.75 * actualSL
+
+// A low-volume reclaim well away from session VWAP needs sustained directional confirmation.
+bool stretchedMidday = coverageMode != "Entry Quality" and coverageMode != "Price-scaled ATR" and rthOpenMinute >= afternoonStartMinute and
+     apexCloseMinute < 14 * 60 and entryHeadroom <= 2500.0 and vwapDistanceAtr > 4.0 and reclaimRelativeVolume < 1.6
+bool longParticipationOK = not stretchedMidday or longMove30 >= 1.0
+bool shortParticipationOK = not stretchedMidday or longMove30 <= -1.0
+
+// Allow a lower absolute ATR only if the move is expanding and well supported.
+bool relativeAtrEligible = coverageMode == "Relative expansion" and rthOpenMinute >= afternoonStartMinute and
+     apexFlattenMinute - apexCloseMinute >= 60 and entryHeadroom >= 3.0 * plannedLossUsd and
+     atr >= 0.15 * actualSL and atrRelativeToHour >= 1.20 and reclaimRelativeVolume >= 2.25 and vwapDistanceAtr <= 6.0
+bool longRangeGateOK = afternoonRangeOK or (relativeAtrEligible and longMove5 >= 1.5)
+bool shortRangeGateOK = afternoonRangeOK or (relativeAtrEligible and longMove5 <= -1.5)
+
+// Apply the new confirmations only to signals admitted by the lower scaled ATR floor.
+bool usesLowerAtrFloor = scaledAtr and (lowHeadroom or startupAtrGate) and atr < minimumAfternoonAtr
+bool strongReversalOnly = excursionMode == "Strong reversal and cutoff"
+bool checkSlowDirection = strongReversalOnly or excursionMode == "Directional alignment" or excursionMode == "Direction and cutoff"
+float allowedAdverseMomentum = strongReversalOnly ? 1.0 : 0.0
+bool checkCutoffParticipation = strongReversalOnly or excursionMode == "Cutoff participation" or excursionMode == "Direction and cutoff"
+bool needsSlowDirection = usesLowerAtrFloor and checkSlowDirection and rthOpenMinute >= afternoonStartMinute and apexCloseMinute < 14 * 60
+bool longSlowDirectionOK = not needsSlowDirection or longMove30 >= -allowedAdverseMomentum
+bool shortSlowDirectionOK = not needsSlowDirection or longMove30 <= allowedAdverseMomentum
+bool cutoffParticipationOK = not usesLowerAtrFloor or not checkCutoffParticipation or
+     apexFlattenMinute - apexCloseMinute > 5 or reclaimRelativeVolume >= 2.0
+
+// A wide confirmation needs a close beyond the prior directional extreme while cushion is thin.
+bool screenWideConfirmation = (testPriorBreak or (monthlyTest == "Prior break at open" and morningSignal)) and
+     thinCushion and confirmationRange >= 1.25 * actualSL
+bool longPriorBreakOK = not screenWideConfirmation or longPriorExtremeGap <= -0.10
+bool shortPriorBreakOK = not screenWideConfirmation or shortPriorExtremeGap <= -0.10
+
+// Skip a wide zone near VWAP when the fixed stop sits well inside the structure.
+bool screenZoneWidth = (monthlyTest == "Zone width near VWAP" or monthlyTest == "Prior break and zone width") and
+     rthOpenMinute >= afternoonStartMinute and entryHeadroom < 1500.0 and vwapDistanceAtr < 0.50
+bool longZoneWidthOK = not screenZoneWidth or longZoneRisk < 2.0 * actualSL
+bool shortZoneWidthOK = not screenZoneWidth or shortZoneRisk < 2.0 * actualSL
+
+// Re-entry still requires the full original signal and Apex gates. The cap is two submissions per day.
+bool retryAvailable = testUnfilledRetry and submissionsToday == 1 and firstOrderExpired
+bool afternoonReentryAvailable = testAfternoonReentry and submissionsToday == 1 and firstOpeningWon and
+     rthOpenMinute >= afternoonStartMinute and qNetProfit >= 2600.0 and apexPeakProfit >= 2600.0 and
+     entryHeadroom >= 4.0 * plannedLossUsd and reclaimRelativeVolume >= 2.0
+bool dailyAttemptAvailable = firstAttemptAvailable or retryAvailable or afternoonReentryAvailable
+
+// Screen only confirmed entry bars. Exits and Apex risk sizing remain governed by the fixed bracket.
+bool ddOpeningNeedsBreak = morningSignal and confirmationRange >= 1.5 * actualSL and not openingBodyStrong
+bool ddOpeningOverextended = morningSignal and reclaimRangeAtr > 4.5 and vwapDistanceAtr > 1.0
+bool ddAfternoonThin = not morningSignal and vwapDistanceAtr > 4.0
+
+ddEntryOK(float priorGap, float move5, float move15, int retestAge) =>
+    // Above the original thin-cushion gate, require an actual break of the prior extreme.
+    bool passesOpeningBreak = not ddOpeningNeedsBreak or priorGap < 0.0
+    bool noisyOpeningReclaim = morningSignal and vwapDistanceAtr <= 0.75 and
+         (retestAge <= 1 or move5 <= -0.50)
+    bool abruptOpeningImpulse = morningSignal and confirmationRange >= 1.5 * actualSL and
+         priorGap > -1.0 and move5 > move15 and move15 >= 1.0
+    bool lackOfFollowThrough = ddAfternoonThin and move5 < 0.25 and priorGap > 0.50
+    passesOpeningBreak and not (ddOpeningOverextended or noisyOpeningReclaim or abruptOpeningImpulse or lackOfFollowThrough)
+
+entryFeature(float value) =>
+    str.tostring(value, "#.#####")
+
+longSignal = baseLongSignal and apexCanEnter and splitSessionOK and reclaimVolumeOK and afternoonVolatilityOK and openingVolatilityOK and openingBrakeOK and afternoonBrakeOK and afternoonPathOK and dailyAttemptAvailable and headroomSessionOK and afternoonVwapDistanceOK and longRangeGateOK and cutoffLeadOK and fedEntryOK and longLowHeadroomOK and followUpLongOK and vwapLongOK and longPriorBarOK and longContextOK and longNoonRetestOK and longOpeningQualityOK and longAfternoonQualityOK and middayReserveOK and longParticipationOK and longSlowDirectionOK and cutoffParticipationOK and longPriorBreakOK and longZoneWidthOK and ddEntryOK(longPriorExtremeGap, longMove5, longMove15, bar_index - bullTouchBar)
+shortSignal = baseShortSignal and apexCanEnter and splitSessionOK and reclaimVolumeOK and afternoonVolatilityOK and openingVolatilityOK and openingBrakeOK and afternoonBrakeOK and afternoonPathOK and dailyAttemptAvailable and headroomSessionOK and afternoonVwapDistanceOK and shortRangeGateOK and cutoffLeadOK and fedEntryOK and shortLowHeadroomOK and followUpShortOK and vwapShortOK and shortPriorBarOK and shortContextOK and shortNoonRetestOK and shortOpeningQualityOK and shortAfternoonQualityOK and middayReserveOK and shortParticipationOK and shortSlowDirectionOK and cutoffParticipationOK and shortPriorBreakOK and shortZoneWidthOK and ddEntryOK(shortPriorExtremeGap, -longMove5, -longMove15, bar_index - bearTouchBar)
+
+// ==========================================
+// 14. ORDERS
+// ==========================================
+// The limit is eligible on the next available bar only. A gap beyond the cap
+// can retrace to the limit within that bar. There is no market fallback.
+var int pendingSignalBar = na
+var int closedTradesAtSignal = 0
+var string pendingEntryId = ""
+var string pendingExitId = ""
+bool expiredUnfilled = false
+
+if barstate.isconfirmed and not na(pendingSignalBar) and bar_index > pendingSignalBar
+    // A flat position can also mean a complete round trip on the entry bar.
+    expiredUnfilled := qPositionSize == 0 and qClosedCount == closedTradesAtSignal
+    if expiredUnfilled
+        strategy.cancel(pendingEntryId)
+        strategy.cancel(pendingExitId)
+        if testUnfilledRetry and lastAttemptDate == apexDate and submissionsToday == 1
+            firstOrderExpired := true
+    pendingSignalBar := na
+    pendingEntryId := ""
+    pendingExitId := ""
+
+int capDistanceTicks = math.floor(math.min(10.0, 0.25 * atr) / syminfo.mintick)
+float entryCap = longSignal ? math.round_to_mintick(close + capDistanceTicks * syminfo.mintick) : shortSignal ? math.round_to_mintick(close - capDistanceTicks * syminfo.mintick) : na
+
+if gQOn and strategy.position_size == 0 and gAllows(plannedLossUsd, 0.0, false) and (longSignal or shortSignal)
+    // Count order submissions, including orders that never fill.
+    lastAttemptDate := apexDate
+    submissionsToday += 1
+    firstOrderExpired := false
+    firstOpeningWon := false
+    submittedInMorning := morningSignal
+    pendingSignalBar := bar_index
+    closedTradesAtSignal := qClosedCount
+    pendingEntryId := longSignal ? "Long" : "Short"
+    pendingExitId := longSignal ? "Long Exit" : "Short Exit"
+    string directionTag = longSignal ? "OB LONG" : "OB SHORT"
+    float side = longSignal ? 1.0 : -1.0
+    string diagnostics = entryDiagnostics ? " d=" +
+         entryFeature(atr) + "," + entryFeature(reclaimRelativeVolume) + "," + entryFeature(atrRelativeToHour) + "," +
+         entryFeature(side * longMove5) + "," + entryFeature(side * longMove15) + "," + entryFeature(side * longMove30) + "," +
+         entryFeature(side * (close - rthVwap) / atr) + "," + entryFeature(trendPathEfficiency) + "," +
+         entryFeature(reclaimRangeAtr) + "," + entryFeature(longSignal ? longRangePosition : 1.0 - longRangePosition) + "," +
+         entryFeature(longSignal ? longZoneReclaim : shortZoneReclaim) + "," + entryFeature(longSignal ? longZoneRisk : shortZoneRisk) + "," +
+         str.tostring(bar_index - (longSignal ? bullTouchBar : bearTouchBar)) + "," + entryFeature(entryHeadroom) + "," +
+         entryFeature(longSignal ? longPriorExtremeGap : shortPriorExtremeGap) + "," + entryFeature(reclaimBodyAtr) : ""
+    string fillTag = directionTag + " |p=" + gPhaseTag + "| " + diagnostics + " | q24l=" + str.tostring(time_close) + "," + str.tostring(close, format.mintick) + "," + str.tostring(entryCap, format.mintick) + ";tp=" + str.tostring(tpTicks) + ";sl=" + str.tostring(slTicks) + ";qty=" + str.tostring(contracts)
+    if longSignal
+        strategy.entry("Long", strategy.long, qty=contracts, limit=entryCap, comment=fillTag, alert_message="Q24L_ENTRY")
+        strategy.exit("Long Exit", from_entry="Long", profit=tpTicks, loss=slTicks, alert_message="Q24L_BRACKET")
+    else
+        strategy.entry("Short", strategy.short, qty=contracts, limit=entryCap, comment=fillTag, alert_message="Q24L_ENTRY")
+        strategy.exit("Short Exit", from_entry="Short", profit=tpTicks, loss=slTicks, alert_message="Q24L_BRACKET")
+    botEntryAlert("Q24L", longSignal, contracts, slTicks, tpTicks)
+
+if baseLongSignal
+    bullActive := false
+if baseShortSignal
+    bearActive := false
+
+if barstate.isconfirmed and not apexCanEnter
+    if qPositionSize != 0
+        strategy.close_all(comment="Apex calendar cutoff", alert_message="Q24L_CLOSE")
+
+// Session analytics and order intents adapted from frozen KQuant Volume75 Time8.
+const string KQ_NY = "America/New_York"
+const string KQ_ENTRY = "KQuant · Entry score proxies"
+const string KQ_EXIT = "KQuant · Exits"
+const string KQ_REGIME = "KQuant · Adaptive regime and equity"
+const string KQ_LIMITS = "KQuant · Session and realized daily limits"
+
+float kBaseCutoff = input.float(38.0, "Minimum score", minval=0, maxval=100, group=KQ_ENTRY)
+string kEntryCandidate = input.string("EMA 34 direction", "Candidate trigger",
+     options=["Previous-bar break", "EMA 34 direction", "ROC20 expansion"], group=KQ_ENTRY)
+int kMomentumBars = input.int(2, "Score momentum lookback", minval=1, group=KQ_ENTRY)
+string kMomentumMethod = input.string("Globex and RTH VWAP", "Momentum model",
+     options=["Close change", "Globex and RTH VWAP"], group=KQ_ENTRY)
+string kPressureMethod = input.string("Candle body (20 bars)", "Pressure model",
+     options=["Close location (8 bars)", "Candle body (20 bars)"], group=KQ_ENTRY)
+bool kRequireScoreImprovement = input.bool(false, "Require score improvement over 8 bars", group=KQ_ENTRY)
+bool kRequireDirectionalCandle = input.bool(true, "Require the signal candle to close in the trade direction", group=KQ_ENTRY)
+float kMinRelativeVolume = input.float(0.75, "Minimum volume as a fraction of the 20-bar average", minval=0.0, step=0.05, group=KQ_ENTRY)
+bool kUseEma34Distance = input.bool(false, "Use price distance from EMA 34 for trend score", group=KQ_ENTRY)
+bool kAlternate = input.bool(true, "Require alternating filled sides", group=KQ_ENTRY)
+bool kUseChop = input.bool(true, "Block entries and exit in chop", group=KQ_ENTRY)
+string kChopMethod = input.string("4K background proxy", "Chop model",
+     options=["Choppiness Index", "4K background proxy"], group=KQ_ENTRY)
+float kChopThreshold = input.float(54.0, "Choppiness Index threshold", minval=0, maxval=100, group=KQ_ENTRY)
+
+// The observed Tier 1 fills fit half ATR(10). The separate hard-target input shown
+// in the clip is 1.0 ATR, available here as an alternative reconstruction.
+float kTargetAtr = input.float(0.5, "Tier 1 target in ATR", minval=0.25, step=0.25, group=KQ_EXIT)
+float kStopAtr = input.float(2.0, "Stop distance in ATR", minval=0.25, step=0.25, group=KQ_EXIT)
+bool kCapStop = input.bool(true, "Cap nominal stop distance", group=KQ_EXIT)
+float kStopCapUsd = input.float(1250, "Nominal stop cap per contract ($)", minval=5, group=KQ_EXIT)
+bool kFixedStop = input.bool(false, "Test a fixed stop at the nominal cap distance", group=KQ_EXIT)
+bool kLateSessionExit = input.bool(true, "Evaluate session exit after first out-of-window bar", group=KQ_EXIT)
+bool kAllowLastSignal = input.bool(true, "Allow last signal to fill at 11:52 New York time", group=KQ_EXIT)
+int kMaxHoldingBars = input.int(8, "Maximum holding bars (0 disables)", minval=0, group=KQ_EXIT)
+float kRiskDrawdownTrigger = input.float(0.0, "Closed equity drawdown that reduces the stop cap ($)", minval=0.0, group=KQ_EXIT)
+float kReducedStopCapUsd = input.float(1000.0, "Reduced stop cap per contract ($)", minval=5.0, group=KQ_EXIT)
+
+bool kUseAdaptive = input.bool(true, "Adapt to last five realized outcomes", group=KQ_REGIME)
+bool kUseEquityFilter = input.bool(true, "Use equity filter proxy", group=KQ_REGIME)
+float kEquityStrictness = input.float(5.0, "Equity filter score increase (%)", minval=0, group=KQ_REGIME)
+
+float kDayLossLimit = input.float(500, "Daily loss halt ($)", minval=0, group=KQ_LIMITS)
+bool kStrictLossBoundary = input.bool(false, "Halt only after exceeding the daily loss limit", group=KQ_LIMITS)
+float kDayWinLimit = input.float(1000, "Daily profit halt ($)", minval=0, group=KQ_LIMITS)
+int kLossStreakLimit = input.int(2, "Consecutive daily losses before halt", minval=1, group=KQ_LIMITS)
+int kEntryDelayMinutes = input.int(19, "Minutes to wait after the 09:45 entry window starts", minval=0, maxval=120, group=KQ_LIMITS)
+int kPauseSessions = input.int(0, "Skip sessions after a large realized loss", minval=0, maxval=10, group=KQ_LIMITS)
+float kPauseLossUsd = input.float(1000, "Realized loss triggering the session pause ($)", minval=5, group=KQ_LIMITS)
+
+kMinuteInNy(int barTime) =>
+    hour(barTime, KQ_NY) * 60 + minute(barTime, KQ_NY)
+
+kDateInNy(int barTime) =>
+    year(barTime, KQ_NY) * 10000 + month(barTime, KQ_NY) * 100 + dayofmonth(barTime, KQ_NY)
+
+kBounded(float value) =>
+    math.max(-1.0, math.min(1.0, value))
+
+kAnchoredVwap(bool reset) =>
+    var float sumPriceVolume = 0.0
+    var float sumVolume = 0.0
+    float barVolume = nz(volume)
+    sumPriceVolume := (reset ? 0.0 : sumPriceVolume) + hlc3 * barVolume
+    sumVolume := (reset ? 0.0 : sumVolume) + barVolume
+    sumVolume > 0.0 ? sumPriceVolume / sumVolume : close
+
+kFeatures() =>
+    int openMinute = kMinuteInNy(time)
+    int closeMinute = kMinuteInNy(time_close)
+    int weekday = dayofweek(time, KQ_NY)
+    int tradeDate = kDateInNy(time)
+    int sessionStart = 9 * 60 + 45
+    int sessionEnd = 11 * 60 + 50
+    bool weekdaySession = weekday >= dayofweek.monday and weekday <= dayofweek.friday
+    bool entryWindow = weekdaySession and openMinute >= sessionStart + kEntryDelayMinutes and openMinute < sessionEnd and
+         (closeMinute < sessionEnd or (kAllowLastSignal and kLateSessionExit and closeMinute == 11 * 60 + 52))
+    // The public examples show a fill at 11:52 and a SessionEnd fill at 11:56.
+    // The late mode evaluates at the end of the 11:52 bar, then uses a next-open order.
+    bool sessionExpired = not weekdaySession or openMinute < sessionStart or openMinute >= sessionEnd or
+         (not kLateSessionExit and closeMinute >= sessionEnd)
+
+    float atr = ta.atr(10)
+    float scale = math.max(atr, syminfo.mintick)
+    float ema3 = ta.ema(close, 3)
+    float ema8 = ta.ema(close, 8)
+    float ema34 = ta.ema(close, 34)
+    float moveTwo = close - close[2]
+    [plusDi, minusDi, adx] = ta.dmi(10, 10)
+    float candleRange = math.max(high - low, syminfo.mintick)
+    float closeLocation = (2 * close - high - low) / candleRange
+    bool globexReset = openMinute >= 18 * 60 and (openMinute[1] < 18 * 60 or tradeDate != tradeDate[1])
+    bool cashReset = openMinute >= 9 * 60 + 30 and openMinute < 16 * 60 and
+         (openMinute[1] < 9 * 60 + 30 or tradeDate != tradeDate[1])
+    float globexVwap = kAnchoredVwap(globexReset)
+    float cashVwap = kAnchoredVwap(cashReset)
+    float trend = kBounded((kUseEma34Distance ? close - ema34 : ema3 - ema8) / scale)
+    // Test an interpretation of the vendor's multi-session momentum description with
+    // four-minute HLC3 and volume. Cash VWAP starts at the first bar open at or after 09:30.
+    float sessionMomentum = 0.5 * (kBounded((close - globexVwap) / scale) + kBounded((close - cashVwap) / scale))
+    float momentum = kMomentumMethod == "Globex and RTH VWAP" ? sessionMomentum : kBounded((close - close[kMomentumBars]) / scale)
+    float volatilityRegime = kBounded((plusDi - minusDi) / math.max(plusDi + minusDi, 1.0)) * math.min(adx / 25.0, 1.0)
+    bool bodyPressure = kPressureMethod == "Candle body (20 bars)"
+    int pressureLength = bodyPressure ? 20 : 8
+    float pressureInput = bodyPressure ? (close - open) / candleRange : closeLocation
+    float volumeSum = math.sum(nz(volume), pressureLength)
+    float pressure = volumeSum > 0 ? kBounded(math.sum(pressureInput * nz(volume), pressureLength) / volumeSum) : 0.0
+    float score = 25.0 * (trend + momentum + volatilityRegime + pressure)
+
+    float chopRange = math.max(ta.highest(high, 14) - ta.lowest(low, 14), syminfo.mintick)
+    float choppiness = 100.0 * math.log10(math.max(1.0, math.sum(ta.tr(true), 14) / chopRange)) / math.log10(14.0)
+    // Coefficients fitted to bright amber background pixels in the early 4K frames.
+    // The mode is a testable proxy for compression, not a recovered Chop Zone rule.
+    float ema14 = ta.ema(close, 14)
+    float normalizedSlope = math.abs(ema14 - ema14[4]) / scale
+    float normalizedRange = (ta.highest(high, 12) - ta.lowest(low, 12)) / scale
+    float pathLength = math.sum(math.abs(ta.change(close)), 10)
+    float efficiency = math.abs(close - close[10]) / math.max(pathLength, syminfo.mintick)
+    float backgroundScore = -3.428287 + 1.193194 * (0.486275 - normalizedSlope) / 0.393967 +
+         1.048055 * (3.636005 - normalizedRange) / 1.048310 +
+         0.702688 * (0.330420 - efficiency) / 0.238603
+    bool chop = kChopMethod == "4K background proxy" ? backgroundScore >= -1.36 : choppiness >= kChopThreshold
+    // The local break pattern covers the five chart examples, but misses some inferred
+    // historical entries. EMA 34 direction is a broader comparison on the same score.
+    float normalizedRoc20 = (close - close[20]) / scale
+    int sinceUp = ta.barssince(ta.crossover(normalizedRoc20, 0.75))
+    int sinceDown = ta.barssince(ta.crossunder(normalizedRoc20, -0.75))
+    bool longCandidate = switch kEntryCandidate
+        "Previous-bar break" => high > high[1] and close > ema3 and moveTwo > 0
+        "ROC20 expansion" => sinceUp <= 1 and close > ema34 + 0.25 * scale
+        => close > ema34
+    bool shortCandidate = switch kEntryCandidate
+        "Previous-bar break" => low < low[1] and close < ema3 and moveTwo < 0
+        "ROC20 expansion" => sinceDown <= 1 and close < ema34 - 0.25 * scale
+        => close < ema34
+    float averageVolume = ta.sma(volume, 20)
+    bool volumeReady = kMinRelativeVolume == 0.0 or (averageVolume > 0.0 and volume >= kMinRelativeVolume * averageVolume)
+    bool longTechnique = longCandidate and (not kRequireDirectionalCandle or close > open)
+    bool shortTechnique = shortCandidate and (not kRequireDirectionalCandle or close < open)
+    [bar_index, time_close, tradeDate, entryWindow, sessionExpired, score, score[8], atr, chop, volumeReady, longTechnique, shortTechnique]
+
+[kIndex, kFeatureClose, kTradeDate, kWindow, kExpired, kScore, kScore8, kAtr, kChop, kVolReady, kLongTech, kShortTech] = request.security(
+     syminfo.tickerid, "4", kFeatures(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+bool kReady = barstate.isconfirmed and time_close == kFeatureClose
+
+// Keep KQuant's broker-dependent state separate from Q24L and from the account gate.
+var array<float> kRecentOutcomes = array.new<float>()
+var array<int> kRollingIndices = array.new<int>()
+var array<float> kRollingNets = array.new<float>()
+var int kProcessedTrades = 0
+var int kLastLossBar = na
+var int kLastFilledSide = 0
+var int kDailyLossStreak = 0
+var float kRealizedNet = 0.0
+var float kStartingNet = 0.0
+var float kClosedPeak = 0.0
+var bool kDailyHalted = false
+var bool kEquityPressure = false
+var int kDay = na
+var int kOpenBar = na
+var int kSessionNumber = 0
+var int kPausedThrough = -1
+var bool kPreviousWindow = false
+
+bool kLongSignal = false
+bool kShortSignal = false
+int kTargetTicks = na
+int kStopTicks = na
+string kCloseComment = ""
+bool kImmediateClose = false
+
+kIsEntry(string entryId) =>
+    entryId == "KLong" or entryId == "KShort"
+
+if kReady
+    if kWindow and not kPreviousWindow
+        kSessionNumber += 1
+    kPreviousWindow := kWindow
+
+    if na(kDay) or kTradeDate != kDay
+        kDay := kTradeDate
+        kStartingNet := kRealizedNet
+        kDailyLossStreak := 0
+        kDailyHalted := false
+
+    if strategy.closedtrades > kProcessedTrades
+        int kFirstNew = math.max(kProcessedTrades, nz(strategy.closedtrades.first_index, 0))
+        for kTrade = kFirstNew to strategy.closedtrades - 1
+            if kIsEntry(strategy.closedtrades.entry_id(kTrade))
+                float kQty = strategy.closedtrades.size(kTrade)
+                float kMove = strategy.closedtrades.exit_price(kTrade) - strategy.closedtrades.entry_price(kTrade)
+                float kRealized = strategy.convert_to_account(kMove * kQty * syminfo.pointvalue) - strategy.closedtrades.commission(kTrade)
+                kRealizedNet += kRealized
+                array.push(kRecentOutcomes, kRealized)
+                if array.size(kRecentOutcomes) > 5
+                    array.shift(kRecentOutcomes)
+                if kRealized < 0
+                    // The first confirmed 4m close following this fill is its chart bar.
+                    kLastLossBar := kIndex
+                if kPauseSessions > 0 and kRealized <= -kPauseLossUsd
+                    kPausedThrough := kSessionNumber + kPauseSessions
+                if kDateInNy(strategy.closedtrades.exit_time(kTrade)) == kTradeDate
+                    kDailyLossStreak := kRealized < 0 ? kDailyLossStreak + 1 : 0
+                kLastFilledSide := kQty > 0 ? 1 : -1
+                kOpenBar := na
+        kProcessedTrades := strategy.closedtrades
+
+    bool kOwnPosition = strategy.opentrades > 0 and kIsEntry(strategy.opentrades.entry_id(0))
+    if kOwnPosition
+        kLastFilledSide := strategy.position_size > 0 ? 1 : -1
+        if na(kOpenBar)
+            kOpenBar := kIndex
+    else
+        kOpenBar := na
+
+    float kDayNet = kRealizedNet - kStartingNet
+    bool kDailyLossCrossed = kStrictLossBoundary ? kDayNet < -kDayLossLimit : kDayNet <= -kDayLossLimit
+    kDailyHalted := kDailyHalted or (kDayLossLimit > 0 and kDailyLossCrossed) or
+         (kDayWinLimit > 0 and kDayNet >= kDayWinLimit) or kDailyLossStreak >= kLossStreakLimit
+
+    float kRecentMean = array.size(kRecentOutcomes) == 5 ? array.avg(kRecentOutcomes) : na
+    bool kCold = kUseAdaptive and kRecentMean <= -25.0
+    bool kHot = kUseAdaptive and kRecentMean >= 25.0
+    float kRegimeMultiplier = not kUseAdaptive or na(kRecentMean) or kHot ? 1.0 : kCold ? 1.25 : 1.05
+    bool kCooling = kCold and not na(kLastLossBar) and kIndex - kLastLossBar <= 8
+
+    // Monotone window of realized KQuant equity over 2,000 KQuant chart bars.
+    while array.size(kRollingIndices) > 0 and array.first(kRollingIndices) <= kIndex - 2000
+        array.shift(kRollingIndices)
+        array.shift(kRollingNets)
+    while array.size(kRollingNets) > 0 and array.last(kRollingNets) <= kRealizedNet
+        array.pop(kRollingIndices)
+        array.pop(kRollingNets)
+    array.push(kRollingIndices, kIndex)
+    array.push(kRollingNets, kRealizedNet)
+    float kDrawdown = array.first(kRollingNets) - kRealizedNet
+    kClosedPeak := math.max(kClosedPeak, kRealizedNet)
+    kEquityPressure := kUseEquityFilter and (kEquityPressure ? kDrawdown > 250 : kDrawdown >= 400)
+    float kThreshold = kBaseCutoff * kRegimeMultiplier * (kEquityPressure ? 1.0 + kEquityStrictness / 100.0 : 1.0)
+
+    if kOwnPosition
+        if kExpired
+            kCloseComment := "SessionEnd"
+            kImmediateClose := not kLateSessionExit
+        else if kUseChop and kChop
+            kCloseComment := "ChopZone"
+        else if kMaxHoldingBars > 0 and kIndex - kOpenBar + 1 >= kMaxHoldingBars
+            kCloseComment := "TimeStop"
+    else
+        bool kCanEnter = kWindow and not kDailyHalted and kSessionNumber > kPausedThrough and not kCooling and
+             (not kUseChop or not kChop) and not na(kScore) and kAtr > 0 and kVolReady
+        bool kLongScore = kScore >= kThreshold and (not kRequireScoreImprovement or kScore > kScore8)
+        bool kShortScore = kScore <= -kThreshold and (not kRequireScoreImprovement or kScore < kScore8)
+        kLongSignal := kCanEnter and kLongTech and kLongScore and (not kAlternate or kLastFilledSide != 1)
+        kShortSignal := kCanEnter and kShortTech and kShortScore and (not kAlternate or kLastFilledSide != -1)
+        if kLongSignal or kShortSignal
+            bool kUseReducedStop = kRiskDrawdownTrigger > 0.0 and kClosedPeak - kRealizedNet >= kRiskDrawdownTrigger
+            float kActiveStopCap = kUseReducedStop ? math.min(kStopCapUsd, kReducedStopCapUsd) : kStopCapUsd
+            float kSymbolCap = strategy.convert_to_symbol(kActiveStopCap)
+            int kCapTicks = math.max(1, int(math.floor(kSymbolCap / (syminfo.mintick * syminfo.pointvalue))))
+            int kAtrStopTicks = math.max(1, int(math.round(kAtr * kStopAtr / syminfo.mintick)))
+            kTargetTicks := math.max(1, int(math.round(kAtr * kTargetAtr / syminfo.mintick)))
+            kStopTicks := kFixedStop ? kCapTicks : kCapStop ? math.min(kAtrStopTicks, kCapTicks) : kAtrStopTicks
+
+
+// Stage admission changes only KQuant order submission.
+bool kStaged = str.startswith(gMode, "S")
+int kHardStopPoints = gMode == "U20" or gMode == "S20" ? 20 : gMode == "U25" or gMode == "S25" ? 25 : 30
+int kHardStopTicks = int(math.round(kHardStopPoints / syminfo.mintick))
+
+kPhaseAllows(float reservedLoss, float targetReserve) =>
+    float projectedPeak = math.max(gPeak, gCash + targetReserve)
+    float residual = gCash - gFloor(projectedPeak, gPA) - reservedLoss
+    bool evReady = not gPA and gCash >= 750.0
+    bool paReady = gPA and gPeak >= 2600.0 and gDayStart >= 2600.0 and reservedLoss <= gMaeLimit
+    not kStaged or (not gTerminal and (evReady or paReady) and residual >= 1250.0)
+
+// Q24L submitted first above. A pending Q24L limit reserves its next eligible bar.
+if gKOn and gOpenId == "KLong" or gKOn and gOpenId == "KShort"
+    if kCloseComment != ""
+        strategy.close(gOpenId, comment=kCloseComment, immediately=kImmediateClose, alert_message="KQUANT_CLOSE")
+
+bool fwKOrder = false
+if gKOn and strategy.position_size == 0 and na(pendingSignalBar) and (kLongSignal or kShortSignal)
+    float kReservedLoss = kHardStopTicks * syminfo.mintick * syminfo.pointvalue + 6 * syminfo.mintick * syminfo.pointvalue + 3.10
+    float kTargetReserve = kTargetTicks * syminfo.mintick * syminfo.pointvalue
+    if kPhaseAllows(kReservedLoss, kTargetReserve)
+        fwKOrder := true
+        string kId = kLongSignal ? "KLong" : "KShort"
+        string kTag = "KQuant |p=" + gPhaseTag + "| tp=" + str.tostring(kTargetTicks) + ";sl=" + str.tostring(kHardStopTicks)
+        strategy.entry(kId, kLongSignal ? strategy.long : strategy.short, qty=1, comment=kTag, alert_message="KQUANT_ENTRY")
+        strategy.exit("K Tier1", from_entry=kId, profit=kTargetTicks, loss=kHardStopTicks,
+             comment_profit="Tier 1 ATR target", comment_loss="Hard stop", alert_message="KQUANT_BRACKET")
+        botEntryAlert("KQUANT", kLongSignal, 1, kHardStopTicks, kTargetTicks)
+
+bool fwQOrder = pendingSignalBar == bar_index
+
+plotshape(showEntrySignals and barstate.isconfirmed and fwQOrder and longSignal, title="Q24L LONG",
+     text="Q24L LONG", style=shape.labelup, location=location.belowbar, color=color.teal, textcolor=color.white, size=size.small)
+plotshape(showEntrySignals and barstate.isconfirmed and fwQOrder and not longSignal, title="Q24L SHORT",
+     text="Q24L SHORT", style=shape.labeldown, location=location.abovebar, color=color.maroon, textcolor=color.white, size=size.small)
+plotshape(showEntrySignals and barstate.isconfirmed and fwKOrder and kLongSignal, title="KQuant LONG",
+     text="KQuant LONG", style=shape.labelup, location=location.belowbar, color=color.teal, textcolor=color.white, size=size.small)
+plotshape(showEntrySignals and barstate.isconfirmed and fwKOrder and not kLongSignal, title="KQuant SHORT",
+     text="KQuant SHORT", style=shape.labeldown, location=location.abovebar, color=color.maroon, textcolor=color.white, size=size.small)
+
+plot(gCash - gFloor(gPeak, gPA), "Shared settled headroom", display=display.data_window)
+plot(gTerminal ? 1 : 0, "Shared account floor touched", display=display.data_window)
+
+// Q24L Paper intent transport. Appended after the original order section.
+bool paperIntentEnabled = input.bool(false, "Expose local Paper intent", group="Paper research")
+bool paperTickerSupported = ticker.standard(syminfo.tickerid) == "CME_MINI:NQ1!"
+bool paperFrame = paperIntentEnabled and botChartSupported and paperTickerSupported and
+     barstate.isrealtime and barstate.isconfirmed
+var int paperEpoch = 0
+int paperHeartbeat = paperFrame ? int(math.floor(timenow / 1000)) : 0
+int paperBarClose = paperFrame ? int(time_close / 1000) : 0
+if paperFrame and paperEpoch == 0
+    paperEpoch := paperHeartbeat
+// The eligible bar must be the next contiguous RTH minute. A missing or
+// non-contiguous minute never creates a longer broker-side lifetime.
+int paperNextOpenMs = time(timeframe.period, "0930-1600:23456", "America/New_York", bars_back=-1)
+int paperNextCloseMs = time_close(timeframe.period, "0930-1600:23456", "America/New_York", bars_back=-1)
+int paperCutoff = paperFrame ? paperBarClose + (apexFlattenMinute - apexCloseMinute) * 60 : 0
+bool paperIntent = paperFrame and fwQOrder and paperNextOpenMs == time_close and
+     paperNextCloseMs == time_close + 60000 and paperNextCloseMs <= paperCutoff * 1000 and
+     contracts == 1 and tpTicks == 410 and slTicks == 80 and not na(entryCap)
+int paperSide = paperIntent ? (longSignal ? 1 : 2) : 0
+int paperExpiry = paperIntent ? int(paperNextCloseMs / 1000) : 0
+int paperPrice = paperIntent ? int(math.round(close / syminfo.mintick)) : 0
+int paperCap = paperIntent ? capDistanceTicks : 0
+int paperLimit = paperIntent ? int(math.round(entryCap / syminfo.mintick)) : 0
+int paperTarget = paperIntent ? tpTicks : 0
+int paperStop = paperIntent ? slTicks : 0
+int paperSchema = paperFrame ? 2401 : 0
+int paperSessionCutoff = paperIntent ? paperCutoff : 0
+
+int paperCheck = 0
+if paperFrame
+    array<int> paperWords = array.from(paperSchema, paperEpoch, paperHeartbeat, paperBarClose,
+         paperSide, paperExpiry, paperPrice, paperCap, paperLimit, paperTarget, paperStop, paperSessionCutoff)
+    string paperPacket = "Q24LPV1"
+    for paperWord in paperWords
+        paperCheck := (paperCheck * 131 + paperWord) % 2147483647
+        paperPacket += "|" + str.tostring(paperWord)
+    // Pine Logs is a persistent, atomic, visible fallback to the Data Window.
+    // The generic one-minute heartbeat is not a signal or quote.
+    log.info(paperPacket + "|" + str.tostring(paperCheck))
+    if fwQOrder and not paperIntent
+        log.warning("Q24L Paper intent suppressed: next contiguous RTH minute or bracket unverified")
+
+plot(paperFrame ? paperSchema : na, "Q24L Paper Schema", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperEpoch : na, "Q24L Paper Epoch", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperHeartbeat : na, "Q24L Paper Heartbeat", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperBarClose : na, "Q24L Paper Bar Close", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperSide : na, "Q24L Paper Side", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperExpiry : na, "Q24L Paper Expiry", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperPrice : na, "Q24L Paper Close Ticks", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperCap : na, "Q24L Paper Cap Ticks", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperLimit : na, "Q24L Paper Limit Ticks", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperTarget : na, "Q24L Paper TP Ticks", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperStop : na, "Q24L Paper SL Ticks", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperSessionCutoff : na, "Q24L Paper Cutoff", format=format.price, precision=0, display=display.data_window)
+plot(paperFrame ? paperCheck : na, "Q24L Paper Checksum", format=format.price, precision=0, display=display.data_window)

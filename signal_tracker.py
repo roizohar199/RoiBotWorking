@@ -73,12 +73,35 @@ def _is_triangle(mask, tip_x, tip_y):
     return min(occupancies) <= 0.35
 
 
-def find_markers(img, rgb, tolerance, min_pixels, side):
-    """Find separate colour components, splitting touching triangle tips.
+def _is_circle(component, left, top, right, bottom):
+    """Require a compact filled disk; reject joined, hollow or clipped shapes."""
+    width, height = right - left, bottom - top
+    if not (6 <= width <= 40 and 6 <= height <= 40 and 0.85 <= width / height <= 1.18):
+        return False
+    observed = np.zeros((height, width), dtype=bool)
+    for y, start, stop in component:
+        observed[y - top, start - left:stop - left] = True
+    yy, xx = np.ogrid[:height, :width]
+    # Renderers differ on whether a boundary pixel's centre or area belongs
+    # to a disk. Test both raster conventions without admitting square corners.
+    for allowance in (0, .5):
+        expected = (((xx - (width - 1) / 2) / ((width - 1) / 2 + allowance)) ** 2
+                    + ((yy - (height - 1) / 2) / ((height - 1) / 2 + allowance)) ** 2 <= 1)
+        intersection = np.count_nonzero(observed & expected)
+        union = np.count_nonzero(observed | expected)
+        if intersection / union >= 0.88:
+            return True
+    return False
+
+
+def find_markers(img, rgb, tolerance, min_pixels, side, shape="triangle"):
+    """Find filled circles or triangles, splitting touching triangle tips.
 
     Coordinates are relative to the calibrated capture area. This is still
     visual evidence, not proof of a new candle or of a TradingView order.
     """
+    if shape not in ("triangle", "circle"):
+        raise ValueError("Unsupported signal shape")
     # Compare byte planes directly: avoid copying/converting the whole RGB
     # image twice per capture. Clamp bounds to preserve uint8 edge behaviour.
     mask = np.ones(img.shape[:2], dtype=bool)
@@ -130,6 +153,17 @@ def find_markers(img, rgb, tolerance, min_pixels, side):
         top = min(y for y, _, _ in component)
         bottom = max(y for y, _, _ in component) + 1
         if right - left < 3 or bottom - top < 3:
+            continue
+        if shape == "circle":
+            if (left == 0 or top == 0 or right == mask.shape[1] or bottom == height
+                    or not _is_circle(component, left, top, right, bottom)):
+                continue
+            actual_top = top if side == "buy" else height - bottom
+            actual_bottom = bottom if side == "buy" else height - top
+            markers.append(Marker(side, (left + right - 1) / 2,
+                                  (actual_top + actual_bottom - 1) / 2,
+                                  left, actual_top, right, actual_bottom,
+                                  sum(stop - start for _, start, stop in component)))
             continue
         envelope = np.full(right - left, height, dtype=int)
         for y, start, stop in component:

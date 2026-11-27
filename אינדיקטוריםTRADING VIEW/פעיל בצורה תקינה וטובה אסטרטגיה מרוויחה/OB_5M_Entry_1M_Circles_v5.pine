@@ -1,0 +1,635 @@
+//@version=6
+indicator("Roi | OB 5M + Entry 1M CIRCLES v5", shorttitle = "OB5M1M v5", overlay = true, behind_chart = false,
+     max_bars_back = 1000, max_boxes_count = 100)
+
+// MULTI-TIMEFRAME v5: attach to STANDARD 1-MINUTE candles.
+// 5M: confirmed structural pivots, close-based BOS and full-candle OB.
+// 1M: known inducement pivot, sweep and confirmed OB rejection.
+// v5 tracks multiple independent OB candidates per side; one visible signal per
+// side/bar. Same-bar sweep/retest is optional and requires a previously known
+// IDM, an open before the sweep level, sweep level at/before OB, directional close,
+// no stop breach and no touch of the pre-bar target. This infers price-level
+// order from OHLC; it does NOT verify individual ticks or place intrabar orders.
+// All HTF tuple fields use [1] + lookahead_on. The first 1M bar AFTER the
+// 5M close imports the context; processing waits for that 1M bar to close.
+// The import candle itself is evaluated at its close, using prior-bar IDM data.
+// A wick in the 5M OB is allowed at BOS; its close must be outside the OB and
+// the BOS candle must not breach the OB stop. Same-bar sweep at the near OB
+// edge is allowed, including an IDM exactly one sweep-distance from that edge.
+// This intentional delay prevents developing 5M data from changing signals.
+// No four-candle delay. Circles mark confirmed signals, not broker fills.
+// Major pivots still need 5 right-hand 5M bars by default (25 minutes).
+// Stop suggestion remains beyond the 5M OB. Maximum-stop filter stays OFF.
+// Source: https://www.youtube.com/shorts/XHBUNvN1pQQ
+// SHORT rule is based on the video. LONG is a mirrored extension.
+// Explicit implementation choices absent from the video:
+// 1. Major pivots use 5M; minor/inducement pivots use 1M, with right-bar confirmation.
+// 2. OB = last opposite candle at/before the confirmed major leg origin.
+// 3. IDM = first still-unswept minor pivot inside the leg, outside the OB.
+// 4. Separate-bar mode is retained as a toggle for comparison.
+// 5. MARKET SIGNAL: later OB touch + directional rejection at candle close.
+//    This replaces the video's limit-at-edge entry; the entry rules differ.
+// 6. No future-data leakage, negative offsets, or backdated signals.
+// 7. Orange/cyan are reserved exclusively for confirmed entry circles.
+// This indicator neither reads broker positions nor places protective orders.
+// Each setup can emit one circle. The bot must deduplicate candle timestamps,
+// ignore historical circles at startup, check position/account, and place SL/TP.
+
+bool enableShort = input.bool(true, "Enable SHORT (video direction)", group = "Signals")
+bool enableLong = input.bool(true, "Enable LONG (mirrored extension)", group = "Signals")
+int majorLen = input.int(5, "5M structure pivot: bars each side", minval = 2, maxval = 30, group = "Structure")
+int minorLen = input.int(1, "1M inducement pivot: bars each side", minval = 1, maxval = 10, group = "Structure")
+int obSearch = input.int(10, "5M OB candle search before leg origin", minval = 1, maxval = 50, group = "Structure")
+int maxLeg = input.int(100, "Maximum 5M bars from leg origin to BOS", minval = 5, maxval = 300, group = "Structure")
+int maxWait = input.int(100, "Setup lifetime after import (1M bars)", minval = 5, maxval = 500, group = "Structure")
+int sweepTicks = input.int(1, "Sweep distance beyond inducement (ticks)", minval = 1, group = "Confirmation")
+int stopTicks = input.int(1, "Stop buffer beyond OB (ticks)", minval = 1, group = "Confirmation")
+bool capStop = input.bool(false, "Enable maximum signal-to-stop distance", group = "Optional filters")
+float maxStop = input.float(10, "Maximum signal-to-stop distance (points)", minval = 0.25, step = 0.25, group = "Optional filters")
+float minRR = input.float(0, "Minimum reward/risk (0 = disabled)", minval = 0, step = 0.1, group = "Optional filters")
+bool allowSameBar = input.bool(true, "Allow supported same-bar sweep + retest", group = "Confirmation")
+int maxCandidates = input.int(8, "Maximum active OBs per side", minval = 1, maxval = 20, group = "Structure")
+bool showDiagnostics = input.bool(false, "Expand rejection counters", group = "Display")
+bool showZones = input.bool(false, "Show neutral OB zones", group = "Display")
+bool showPanel = input.bool(true, "Show process panel", group = "Display")
+string panelCorner = input.string("Bottom right", "Panel position", options = ["Top right", "Top left", "Bottom right", "Bottom left"], group = "Display")
+string panelTimezone = input.string("Asia/Jerusalem", "Panel time zone", group = "Display")
+bool sendAlerts = input.bool(true, "Enable alert() messages", group = "Alerts")
+
+if barstate.isfirst and (not chart.is_standard or not timeframe.isminutes or timeframe.multiplier != 1)
+    runtime.error("Use this indicator on STANDARD 1-MINUTE candles. It requests closed 5M context internally.")
+
+// This function runs inside request.security(), on the 5M dataset.
+htfContexts() =>
+    float ph = ta.pivothigh(high, majorLen, majorLen)
+    float pl = ta.pivotlow(low, majorLen, majorLen)
+    var float structuralHigh = na
+    var float structuralLow = na
+    var int highBar = na
+    var int lowBar = na
+    var int usedHigh = na
+    var int usedLow = na
+    var int shortID = na
+    var int shortSourceClose = na
+    var float shortTop = na
+    var float shortBottom = na
+    var float shortExtreme = na
+    var int longID = na
+    var int longSourceClose = na
+    var float longTop = na
+    var float longBottom = na
+    var float longExtreme = na
+    if not na(ph)
+        structuralHigh := ph
+        highBar := bar_index - majorLen
+    if not na(pl)
+        structuralLow := pl
+        lowBar := bar_index - majorLen
+    bool bearBOS = not na(structuralLow) and close < structuralLow and close[1] >= structuralLow
+    bool bullBOS = not na(structuralHigh) and close > structuralHigh and close[1] <= structuralHigh
+    if bearBOS and (na(usedLow) or lowBar != usedLow)
+        usedLow := lowBar
+        bool validLeg = not na(highBar) and highBar > lowBar and bar_index - highBar <= maxLeg
+        if validLeg
+            int originOffset = bar_index - highBar
+            for k = 0 to obSearch - 1
+                int n = originOffset + k
+                if not na(close[n]) and close[n] > open[n]
+                    // Require a closed departure below OB; permit overlap by wick.
+                    // Formation is invalid if this candle already breaches the stop.
+                    if close < low[n] and high < high[n] + stopTicks * syminfo.mintick
+                        shortID := time_close
+                        shortSourceClose := time_close[n]
+                        shortTop := high[n]
+                        shortBottom := low[n]
+                        shortExtreme := low
+                    break
+    if bullBOS and (na(usedHigh) or highBar != usedHigh)
+        usedHigh := highBar
+        bool validLeg = not na(lowBar) and lowBar > highBar and bar_index - lowBar <= maxLeg
+        if validLeg
+            int originOffset = bar_index - lowBar
+            for k = 0 to obSearch - 1
+                int n = originOffset + k
+                if not na(close[n]) and close[n] < open[n]
+                    if close > high[n] and low > low[n] - stopTicks * syminfo.mintick
+                        longID := time_close
+                        longSourceClose := time_close[n]
+                        longTop := high[n]
+                        longBottom := low[n]
+                        longExtreme := high
+                    break
+    [shortID, shortSourceClose, shortTop, shortBottom, shortExtreme, longID, longSourceClose, longTop, longBottom, longExtreme]
+
+// Offset EVERY exported value in the HTF context, including its event IDs.
+// Cached context IDs persist; the 1M engine consumes each ID at most once.
+closedHtfContexts() =>
+    [si, ss, st, sb, se, li, ls, lt, lb, le] = htfContexts()
+    [si[1], ss[1], st[1], sb[1], se[1], li[1], ls[1], lt[1], lb[1], le[1], time_close[1]]
+
+[shortContextID, shortSourceClose, shortTop5M, shortBottom5M, shortExtreme5M, longContextID, longSourceClose, longTop5M, longBottom5M, longExtreme5M, lastClosed5M] = request.security(syminfo.tickerid, "5", closedHtfContexts(), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+
+type Stats
+    int received = 0
+    int admitted = 0
+    int sweeps = 0
+    int expired = 0
+    int invalid = 0
+    int early = 0
+    int sequence = 0
+    int targetGone = 0
+    int risk = 0
+    int reward = 0
+    int duplicate = 0
+    int importRejected = 0
+    int capacity = 0
+    int confirmations = 0
+    int sameBarConfirmed = 0
+    int merged = 0
+    string lastReason = "Waiting for closed 5M BOS + OB"
+
+type Setup
+    int phase = 0
+    int born = na
+    int source = na
+    int contextID = na
+    float top = na
+    float bottom = na
+    float idm = na
+    float extreme = na
+    float stop = na
+    float target = na
+    bool compactSignal = false
+    box zone = na
+    string reason = "Waiting for 5M BOS + OB"
+
+method beginSetup(Setup s, int side, int eventID, int sourceClose, float top5M, float bottom5M, float extreme5M, array<float> prices, array<int> pivotTimes) =>
+    bool shortSide = side == -1
+    bool recent = not na(eventID) and eventID <= time and time - eventID < maxWait * 60000
+    bool geometryOK = not na(sourceClose) and not na(top5M) and not na(bottom5M) and not na(extreme5M) and top5M > bottom5M
+    // Do not discard an import candle just because it touches the OB.
+    // advance() applies the same stop, sweep, target and rejection checks to it.
+    if recent and geometryOK
+        s.phase := 1
+        s.born := bar_index
+        s.source := sourceClose
+        s.contextID := eventID
+        s.top := top5M
+        s.bottom := bottom5M
+        // The initial target anchor must be known before the import candle.
+        s.extreme := extreme5M
+        s.stop := shortSide ? s.top + stopTicks * syminfo.mintick : s.bottom - stopTicks * syminfo.mintick
+        s.reason := "Closed 5M OB; need 1M inducement pivot"
+        if array.size(prices) > 0
+            for j = 0 to array.size(prices) - 1
+                float p = array.get(prices, j)
+                int pTime = array.get(pivotTimes, j)
+                bool insideLeg = shortSide ? p < s.bottom and p > s.extreme : p > s.top and p < s.extreme
+                if pTime >= s.source and pTime < time and insideLeg
+                    s.idm := p
+                    s.phase := 2
+                    s.reason := "5M OB ready; need 1M liquidity sweep"
+                    break
+        if showZones
+            s.zone := box.new(bar_index, s.top, bar_index + 1, s.bottom, border_color = color.gray, bgcolor = color.new(color.gray, 90), text = "5M OB", text_color = color.gray)
+    else
+        s.reason := not recent ? "Import rejected: stale context" : "Import rejected: invalid OB geometry"
+    s.phase > 0
+
+method confirmEntry(Setup s, int side, float anchor, bool compact, Stats stats) =>
+    s.target := anchor
+    s.phase := 0
+    float riskPoints = side == -1 ? s.stop - close : close - s.stop
+    float rewardPoints = side == -1 ? close - anchor : anchor - close
+    bool signal = false
+    if riskPoints <= 0 or (capStop and riskPoints > maxStop)
+        stats.risk += 1
+        s.reason := "Rejected: signal-to-stop distance"
+    else if rewardPoints <= 0 or rewardPoints / riskPoints < minRR
+        stats.reward += 1
+        s.reason := "Rejected: target / reward-risk"
+    else
+        signal := true
+        s.compactSignal := compact
+        stats.confirmations += 1
+        if compact
+            stats.sameBarConfirmed += 1
+        s.reason := compact ? "Entry confirmed: supported same-bar sweep + retest" : "Entry confirmed: later-bar retest"
+    signal
+
+method advance(Setup s, int side, float newMinor, Stats stats) =>
+    bool signal = false
+    bool shortSide = side == -1
+    int initialPhase = s.phase
+    string oldReason = s.reason
+    if initialPhase > 0
+        if not na(s.zone)
+            box.set_right(s.zone, bar_index)
+        bool expired = bar_index - s.born >= maxWait
+        bool invalid = shortSide ? high >= s.stop : low <= s.stop
+        bool touchedOB = shortSide ? high >= s.bottom : low <= s.top
+        bool rejected = shortSide ? close < s.bottom and close < open : close > s.top and close > open
+        if expired
+            stats.expired += 1
+            s.phase := 0
+            s.reason := "Expired: maximum 1M setup age"
+        else if invalid
+            stats.invalid += 1
+            s.phase := 0
+            s.reason := "Invalidated: price breached OB stop"
+        else if initialPhase == 1 or initialPhase == 2
+            // Preserve a target known BEFORE this candle for a same-bar signal.
+            float priorExtreme = s.extreme
+            s.extreme := shortSide ? math.min(s.extreme, low) : math.max(s.extreme, high)
+            if initialPhase == 1 and not na(newMinor)
+                int pTime = time[minorLen]
+                bool insideLeg = shortSide ? newMinor < s.bottom and newMinor > s.extreme : newMinor > s.top and newMinor < s.extreme
+                if pTime >= s.source and insideLeg
+                    s.idm := newMinor
+                    s.phase := 2
+                    s.reason := "Need 1M liquidity sweep"
+            float sweepLevel = shortSide ? s.idm + sweepTicks * syminfo.mintick : s.idm - sweepTicks * syminfo.mintick
+            bool swept = s.phase == 2 and (shortSide ? high >= sweepLevel : low <= sweepLevel)
+            if swept
+                stats.sweeps += 1
+                if touchedOB
+                    // A gap open inside/past the OB cannot establish this order.
+                    // IDM must already have existed before this candle began.
+                    // Equality supports an IDM exactly one sweep-distance from OB.
+                    bool levelOrder = shortSide ? open < sweepLevel and sweepLevel <= s.bottom : open > sweepLevel and sweepLevel >= s.top
+                    bool supported = allowSameBar and initialPhase == 2 and levelOrder
+                    bool oldTargetTouched = shortSide ? low <= priorExtreme : high >= priorExtreme
+                    if not supported
+                        stats.sequence += 1
+                        s.phase := 0
+                        s.reason := "Rejected: same-bar path unsupported / disabled"
+                    else if oldTargetTouched
+                        stats.targetGone += 1
+                        s.phase := 0
+                        s.reason := "Rejected: pre-bar target touched before confirmation"
+                    else
+                        s.phase := 3
+                        s.target := priorExtreme
+                        s.reason := "Sweep + OB touch; need closed directional rejection"
+                        if rejected
+                            signal := s.confirmEntry(side, priorExtreme, true, stats)
+                else
+                    s.phase := 3
+                    s.target := s.extreme
+                    s.reason := "Sweep confirmed; need later 1M retest + rejection"
+            else if touchedOB
+                stats.early += 1
+                s.phase := 0
+                s.reason := "Rejected: OB touched before known inducement sweep"
+        else if initialPhase == 3
+            bool targetGone = shortSide ? low <= s.target : high >= s.target
+            if targetGone
+                stats.targetGone += 1
+                s.phase := 0
+                s.reason := "Rejected: target exhausted before entry"
+            else if touchedOB and rejected
+                signal := s.confirmEntry(side, s.target, false, stats)
+    if s.reason != oldReason
+        stats.lastReason := s.reason
+    signal
+
+scanPool(array<Setup> pool, int side, float newMinor, Stats stats) =>
+    bool found = false
+    Setup winner = na
+    if array.size(pool) > 0
+        // Newest candidates first. All candidates still receive this bar.
+        for j = array.size(pool) - 1 to 0
+            Setup candidate = array.get(pool, j)
+            bool ready = candidate.advance(side, newMinor, stats)
+            if ready
+                if not found
+                    winner := candidate
+                    found := true
+                else
+                    // One circle/alert per side/bar, even if zones overlap.
+                    stats.merged += 1
+            if candidate.phase == 0
+                array.remove(pool, j)
+    [found, winner]
+
+admitContext(array<Setup> pool, array<int> sources, Stats stats, int side, int eventID, int sourceClose, float top5M, float bottom5M, float extreme5M, array<float> prices, array<int> pivotTimes, float newMinor) =>
+    bool ready = false
+    Setup winner = na
+    stats.received += 1
+    if array.includes(sources, sourceClose)
+        stats.duplicate += 1
+        stats.lastReason := "Skipped: this source OB was already evaluated"
+    else
+        array.push(sources, sourceClose)
+        if array.size(sources) > 500
+            array.shift(sources)
+        Setup candidate = Setup.new()
+        // These arrays still describe pivots available at this candle's OPEN.
+        bool admitted = candidate.beginSetup(side, eventID, sourceClose, top5M, bottom5M, extreme5M, prices, pivotTimes)
+        stats.lastReason := candidate.reason
+        if admitted
+            stats.admitted += 1
+            // Evaluate once on the import candle, only at its confirmed close.
+            ready := candidate.advance(side, newMinor, stats)
+            if ready
+                winner := candidate
+            if candidate.phase > 0
+                // Existing candidates have already received this candle.
+                if array.size(pool) >= maxCandidates
+                    Setup oldest = array.shift(pool)
+                    if not na(oldest.zone)
+                        box.set_right(oldest.zone, bar_index)
+                    stats.capacity += 1
+                array.push(pool, candidate)
+        else
+            stats.importRejected += 1
+    [ready, winner]
+
+viewPool(array<Setup> pool) =>
+    Setup selected = Setup.new()
+    if array.size(pool) > 0
+        for j = 0 to array.size(pool) - 1
+            Setup candidate = array.get(pool, j)
+            if candidate.phase >= selected.phase
+                selected := candidate
+    selected
+
+filteredCount(Stats stats) =>
+    stats.expired + stats.invalid + stats.early + stats.sequence + stats.targetGone + stats.risk + stats.reward + stats.importRejected
+
+float mh = ta.pivothigh(high, minorLen, minorLen)
+float ml = ta.pivotlow(low, minorLen, minorLen)
+var array<float> minorHighPrices = array.new_float()
+var array<int> minorHighTimes = array.new_int()
+var array<float> minorLowPrices = array.new_float()
+var array<int> minorLowTimes = array.new_int()
+var array<Setup> shortPool = array.new<Setup>()
+var array<Setup> longPool = array.new<Setup>()
+var array<int> shortSources = array.new_int()
+var array<int> longSources = array.new_int()
+var Stats shortStats = Stats.new()
+var Stats longStats = Stats.new()
+var int seenShortContext = na
+var int seenLongContext = na
+var int totalShort = 0
+var int totalLong = 0
+var int todayShort = 0
+var int todayLong = 0
+var int previousShort = 0
+var int previousLong = 0
+var string signalDay = ""
+var string previousDay = ""
+var string lastSide = "None"
+var int lastSignalTime = na
+var float lastStop = na
+var float lastTarget = na
+var int lastContextID = na
+var int conflictingBars = 0
+bool shortSignal = false
+bool longSignal = false
+
+if barstate.isconfirmed
+    string barDay = str.format_time(time_close, "yyyy-MM-dd", panelTimezone)
+    if barDay != signalDay
+        previousDay := signalDay
+        previousShort := todayShort
+        previousLong := todayLong
+        todayShort := 0
+        todayLong := 0
+        signalDay := barDay
+    if not na(lastClosed5M) and lastClosed5M > time
+        runtime.error("Unexpected future 5M context.")
+
+    [sReady, sWinner] = scanPool(shortPool, -1, mh, shortStats)
+    [lReady, lWinner] = scanPool(longPool, 1, ml, longStats)
+    bool newShort = not na(shortContextID) and (na(seenShortContext) or shortContextID != seenShortContext)
+    bool newLong = not na(longContextID) and (na(seenLongContext) or longContextID != seenLongContext)
+    if newShort
+        seenShortContext := shortContextID
+        if enableShort
+            [newReady, newWinner] = admitContext(shortPool, shortSources, shortStats, -1, shortContextID, shortSourceClose, shortTop5M, shortBottom5M, shortExtreme5M, minorHighPrices, minorHighTimes, mh)
+            if newReady
+                if sReady
+                    shortStats.merged += 1
+                sReady := true
+                sWinner := newWinner
+    if newLong
+        seenLongContext := longContextID
+        if enableLong
+            [newReady, newWinner] = admitContext(longPool, longSources, longStats, 1, longContextID, longSourceClose, longTop5M, longBottom5M, longExtreme5M, minorLowPrices, minorLowTimes, ml)
+            if newReady
+                if lReady
+                    longStats.merged += 1
+                lReady := true
+                lWinner := newWinner
+
+    shortSignal := enableShort and sReady
+    longSignal := enableLong and lReady
+    if shortSignal and longSignal
+        shortSignal := false
+        longSignal := false
+        conflictingBars += 1
+
+    // Apply this candle's sweep/pruning and new pivots only AFTER admissions.
+    if array.size(minorHighPrices) > 0
+        for j = array.size(minorHighPrices) - 1 to 0
+            if high > array.get(minorHighPrices, j) or time - array.get(minorHighTimes, j) > 3000 * 60000
+                array.remove(minorHighPrices, j)
+                array.remove(minorHighTimes, j)
+    if array.size(minorLowPrices) > 0
+        for j = array.size(minorLowPrices) - 1 to 0
+            if low < array.get(minorLowPrices, j) or time - array.get(minorLowTimes, j) > 3000 * 60000
+                array.remove(minorLowPrices, j)
+                array.remove(minorLowTimes, j)
+    if not na(mh)
+        array.push(minorHighPrices, mh)
+        array.push(minorHighTimes, time[minorLen])
+        if array.size(minorHighPrices) > 500
+            array.shift(minorHighPrices)
+            array.shift(minorHighTimes)
+    if not na(ml)
+        array.push(minorLowPrices, ml)
+        array.push(minorLowTimes, time[minorLen])
+        if array.size(minorLowPrices) > 500
+            array.shift(minorLowPrices)
+            array.shift(minorLowTimes)
+
+    if shortSignal or longSignal
+        Setup winner = shortSignal ? sWinner : lWinner
+        lastSide := shortSignal ? "SHORT" : "LONG"
+        lastSignalTime := time_close
+        lastStop := winner.stop
+        lastTarget := winner.target
+        lastContextID := winner.contextID
+        if shortSignal
+            totalShort += 1
+            todayShort += 1
+        else
+            totalLong += 1
+            todayLong += 1
+        string signalID = syminfo.tickerid + "|OB5M_ENTRY1M_v5|" + str.tostring(lastContextID) + "|" + str.tostring(time) + "|" + lastSide
+        if sendAlerts
+            string payload = '{"event":"entry_signal","strategy":"OB5M_ENTRY1M_v5","signal_id":"' + signalID + '","side":"' + lastSide + '","ticker":"' + syminfo.tickerid + '","interval":"1","bar_open_ms":' + str.tostring(time) + ',"bar_close_ms":' + str.tostring(time_close) + ',"reference_price":' + str.tostring(close, format.mintick) + ',"stop":' + str.tostring(lastStop, format.mintick) + ',"target":' + str.tostring(lastTarget, format.mintick) + '}'
+            alert(payload, alert.freq_once_per_bar_close)
+
+// Signal colors occur ONLY here. No panel or zone uses orange/cyan.
+plotshape(shortSignal, title = "SHORT orange circle", style = shape.circle, location = location.abovebar, color = #FF9800, size = size.normal, offset = 0)
+plotshape(longSignal, title = "LONG cyan circle", style = shape.circle, location = location.belowbar, color = #00E5FF, size = size.normal, offset = 0)
+plot(shortSignal or longSignal ? lastStop : na, "Signal stop", display = display.data_window)
+plot(shortSignal or longSignal ? lastTarget : na, "Signal target", display = display.data_window)
+plot(shortSignal ? -1 : longSignal ? 1 : 0, "Signal direction", display = display.data_window)
+plot(lastSignalTime, "Last signal close (epoch ms)", display = display.data_window)
+plot(lastClosed5M, "Last confirmed 5M close (epoch ms)", display = display.data_window)
+plot(totalShort, "Short signals in loaded history", display = display.data_window)
+plot(totalLong, "Long signals in loaded history", display = display.data_window)
+plot(todayShort, "Short signals today (panel timezone)", display = display.data_window)
+plot(todayLong, "Long signals today (panel timezone)", display = display.data_window)
+plot(previousShort, "Short signals previous observed date", display = display.data_window)
+plot(previousLong, "Long signals previous observed date", display = display.data_window)
+plot(shortStats.received, "Short 5M contexts received", display = display.data_window)
+plot(longStats.received, "Long 5M contexts received", display = display.data_window)
+plot(shortStats.importRejected, "Short imports rejected", display = display.data_window)
+plot(longStats.importRejected, "Long imports rejected", display = display.data_window)
+plot(shortStats.sequence, "Short same-bar path rejected", display = display.data_window)
+plot(longStats.sequence, "Long same-bar path rejected", display = display.data_window)
+plot(shortStats.targetGone, "Short target exhausted", display = display.data_window)
+plot(longStats.targetGone, "Long target exhausted", display = display.data_window)
+plot(shortStats.capacity, "Short capacity evictions", display = display.data_window)
+plot(longStats.capacity, "Long capacity evictions", display = display.data_window)
+plot(shortStats.merged, "Short same-bar candidate confirmations merged", display = display.data_window)
+plot(longStats.merged, "Long same-bar candidate confirmations merged", display = display.data_window)
+plot(conflictingBars, "Conflicting signal bars suppressed", display = display.data_window)
+alertcondition(shortSignal, "SHORT circle - confirmed close", "SHORT | {{ticker}} | {{interval}} | bar {{time}} | reference {{close}}")
+alertcondition(longSignal, "LONG circle - confirmed close", "LONG | {{ticker}} | {{interval}} | bar {{time}} | reference {{close}}")
+
+processStage(Setup s, bool ready, bool enabled) =>
+    not enabled ? "OFF" : ready ? "4 / 4" : str.tostring(s.phase) + " / 4"
+
+processNext(Setup s, bool ready, bool enabled, string side) =>
+    not enabled ? "Disabled" : ready ? side + " READY" : s.phase == 0 ? "5M BOS + OB" : s.phase == 1 ? "1M IDM pivot" : s.phase == 2 ? "1M liquidity sweep" : "1M retest + rejection"
+
+// Compact by default. Enable Expand rejection counters for candidate diagnostics.
+string panelPosition = panelCorner == "Top left" ? position.top_left : panelCorner == "Bottom right" ? position.bottom_right : panelCorner == "Bottom left" ? position.bottom_left : position.top_right
+var table panel = table.new(panelPosition, 3, showDiagnostics ? 18 : 9, bgcolor = color.rgb(25, 27, 32), border_color = color.new(color.gray, 65), border_width = 1)
+if barstate.isfirst
+    table.merge_cells(panel, 1, 6, 2, 6)
+    table.merge_cells(panel, 1, 7, 2, 7)
+if barstate.islast and showPanel
+    Setup bearishView = viewPool(shortPool)
+    Setup bullishView = viewPool(longPool)
+    int latestClosedTime = barstate.isconfirmed ? time_close : time_close[1]
+    bool currentShort = enableShort and lastSide == "SHORT" and not na(lastSignalTime) and lastSignalTime == latestClosedTime
+    bool currentLong = enableLong and lastSide == "LONG" and not na(lastSignalTime) and lastSignalTime == latestClosedTime
+    color headerBg = color.rgb(42, 44, 50)
+    table.cell(panel, 0, 0, "OB 5M/1M v5", text_color = color.white, bgcolor = headerBg, text_size = size.small)
+    table.cell(panel, 1, 0, "SHORT", text_color = color.white, bgcolor = headerBg, text_size = size.small)
+    table.cell(panel, 2, 0, "LONG", text_color = color.white, bgcolor = headerBg, text_size = size.small)
+    table.cell(panel, 0, 1, "Best stage", text_color = color.silver, text_size = size.small)
+    table.cell(panel, 1, 1, processStage(bearishView, currentShort, enableShort), text_color = color.white, text_size = size.small)
+    table.cell(panel, 2, 1, processStage(bullishView, currentLong, enableLong), text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 2, "Waiting for", text_color = color.silver, text_size = size.small)
+    table.cell(panel, 1, 2, processNext(bearishView, currentShort, enableShort, "SHORT"), text_color = color.white, text_size = size.small, tooltip = shortStats.lastReason)
+    table.cell(panel, 2, 2, processNext(bullishView, currentLong, enableLong, "LONG"), text_color = color.white, text_size = size.small, tooltip = longStats.lastReason)
+    table.cell(panel, 0, 3, "Active OBs", text_color = color.silver, text_size = size.small)
+    table.cell(panel, 1, 3, str.tostring(array.size(shortPool)) + " / " + str.tostring(maxCandidates), text_color = color.white, text_size = size.small)
+    table.cell(panel, 2, 3, str.tostring(array.size(longPool)) + " / " + str.tostring(maxCandidates), text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 4, "Signals today", text_color = color.silver, text_size = size.small, tooltip = signalDay + " | " + panelTimezone + " | calendar date of confirmation")
+    table.cell(panel, 1, 4, str.tostring(todayShort), text_color = color.white, text_size = size.small)
+    table.cell(panel, 2, 4, str.tostring(todayLong), text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 5, "Total loaded", text_color = color.silver, text_size = size.small)
+    table.cell(panel, 1, 5, str.tostring(totalShort), text_color = color.white, text_size = size.small)
+    table.cell(panel, 2, 5, str.tostring(totalLong), text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 6, "Last signal", text_color = color.silver, text_size = size.small)
+    table.cell(panel, 1, 6, na(lastSignalTime) ? "None" : lastSide + " " + str.format_time(lastSignalTime, "dd/MM/yy HH:mm:ss", panelTimezone), text_color = color.white, text_size = size.small, tooltip = "Historical signal; not a new entry | " + panelTimezone)
+    table.cell(panel, 0, 7, "Closed 5M", text_color = color.silver, text_size = size.small)
+    table.cell(panel, 1, 7, na(lastClosed5M) ? "Warming up" : str.format_time(lastClosed5M, "dd/MM HH:mm:ss", panelTimezone), text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 8, "Filtered cand.", text_color = color.silver, text_size = size.small, tooltip = "Candidate-level counts; overlapping zones can share the same market event.")
+    table.cell(panel, 1, 8, str.tostring(filteredCount(shortStats)), text_color = color.white, text_size = size.small, tooltip = shortStats.lastReason)
+    table.cell(panel, 2, 8, str.tostring(filteredCount(longStats)), text_color = color.white, text_size = size.small, tooltip = longStats.lastReason)
+    if showDiagnostics
+        array<string> names = array.from("5M OBs received", "OBs admitted", "Sweeps detected", "Early / path", "Invalid / expired", "Target / reward", "Stop filter", "Dup OB / merged", "Capacity drops")
+        array<string> shorts = array.from(str.tostring(shortStats.received), str.tostring(shortStats.admitted), str.tostring(shortStats.sweeps), str.tostring(shortStats.early) + " / " + str.tostring(shortStats.sequence), str.tostring(shortStats.invalid) + " / " + str.tostring(shortStats.expired), str.tostring(shortStats.targetGone) + " / " + str.tostring(shortStats.reward), str.tostring(shortStats.risk), str.tostring(shortStats.duplicate) + " / " + str.tostring(shortStats.merged), str.tostring(shortStats.capacity))
+        array<string> longs = array.from(str.tostring(longStats.received), str.tostring(longStats.admitted), str.tostring(longStats.sweeps), str.tostring(longStats.early) + " / " + str.tostring(longStats.sequence), str.tostring(longStats.invalid) + " / " + str.tostring(longStats.expired), str.tostring(longStats.targetGone) + " / " + str.tostring(longStats.reward), str.tostring(longStats.risk), str.tostring(longStats.duplicate) + " / " + str.tostring(longStats.merged), str.tostring(longStats.capacity))
+        for row = 0 to 8
+            table.cell(panel, 0, row + 9, array.get(names, row), text_color = color.silver, text_size = size.small)
+            table.cell(panel, 1, row + 9, array.get(shorts, row), text_color = color.white, text_size = size.small)
+            table.cell(panel, 2, row + 9, array.get(longs, row), text_color = color.white, text_size = size.small)
+
+// BEGIN ROI LIVE PANEL V1 -- optical transport only; no strategy rule changes.
+// 52 bytes, big endian, MSB-first: RBT1/profile/flags/interval/symbol/
+// heartbeat/signal close/emitted/direction/realtime epoch/Fletcher32/reserved.
+// A fixed table remains visible when chart bars are panned or zoomed.
+// Never derive this packet from chart.left/right_visible_bar_time.
+bool roiShow = input.bool(true, "Show bot realtime signal panel", group="Bot realtime link")
+float roiCellWidth = input.float(0.6, "Link cell width (% pane)", minval=0.4, maxval=2, step=0.1, group="Bot realtime link")
+float roiCellHeight = input.float(0.9, "Link cell height (% pane)", minval=0.7, maxval=3, step=0.1, group="Bot realtime link")
+const string roiAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_!:.-/"
+varip int roiEpoch = 0
+varip int roiClose = 0
+varip int roiEmitted = 0
+varip int roiDirection = 0
+
+roiPut(array<int> data, int offset, int number, int count) =>
+    int remaining = number
+    for step = 0 to count - 1
+        array.set(data, offset + count - 1 - step, remaining % 256)
+        remaining := int(math.floor(remaining / 256))
+
+if barstate.isrealtime
+    if roiEpoch == 0
+        roiEpoch := int(math.floor(timenow / 1000))
+    // The adapter below uses EXACTLY the existing confirmed signal booleans.
+    if longSignal or shortSignal
+        roiClose := int(math.floor(time_close / 1000))
+        roiEmitted := int(math.floor(timenow / 1000))
+        roiDirection := longSignal ? 1 : 2
+
+var table roiLink = table.new(position.middle_left, 28, 18, bgcolor=color.black,
+     frame_width=0, border_width=0, force_overlay=false)
+// Repaint on every realtime execution: Pine rolls table drawings back between
+// ticks. A varip redraw throttle would survive rollback while the table would not.
+if barstate.islast and roiShow
+    array<int> roiBytes = array.new_int(52, 0)
+    array.set(roiBytes, 0, 82)
+    array.set(roiBytes, 1, 66)
+    array.set(roiBytes, 2, 84)
+    array.set(roiBytes, 3, 49)
+    array.set(roiBytes, 4, 2)
+    // tickerid can be an extended JSON identifier (session/adjustment data).
+    // Transport the canonical exchange:symbol while retaining chart.is_standard.
+    string roiTicker = ticker.standard(syminfo.tickerid)
+    bool roiSymbolOK = str.length(roiTicker) >= 1 and str.length(roiTicker) <= 20
+    array.set(roiBytes, 8, str.length(roiTicker))
+    for index = 0 to math.min(19, str.length(roiTicker) - 1)
+        int letter = str.pos(roiAlphabet, str.substring(roiTicker, index, index + 1))
+        if na(letter)
+            roiSymbolOK := false
+        else
+            array.set(roiBytes, 9 + index, letter + 1)
+    array.set(roiBytes, 5, barstate.isrealtime and chart.is_standard and roiSymbolOK ? 3 : 0)
+    roiPut(roiBytes, 6, int(timeframe.in_seconds()), 2)
+    roiPut(roiBytes, 29, int(math.floor(timenow / 1000)), 4)
+    roiPut(roiBytes, 33, roiClose, 4)
+    roiPut(roiBytes, 37, roiEmitted, 4)
+    array.set(roiBytes, 41, roiDirection)
+    roiPut(roiBytes, 42, roiEpoch, 4)
+    int roiSum1 = 0
+    int roiSum2 = 0
+    for word = 0 to 22
+        roiSum1 := (roiSum1 + array.get(roiBytes, word * 2) * 256 + array.get(roiBytes, word * 2 + 1)) % 65535
+        roiSum2 := (roiSum2 + roiSum1) % 65535
+    roiPut(roiBytes, 46, roiSum1, 2)
+    roiPut(roiBytes, 48, roiSum2, 2)
+    for row = 0 to 17
+        for column = 0 to 27
+            bool frameCell = row == 0 or row == 17 or column == 0 or column == 27
+            color roiColor = color.rgb(230, 0, 230)
+            if not frameCell
+                int bitIndex = (row - 1) * 26 + column - 1
+                int byteValue = array.get(roiBytes, int(math.floor(bitIndex / 8)))
+                int bitValue = int(math.floor(byteValue / math.pow(2, 7 - bitIndex % 8))) % 2
+                roiColor := bitValue == 1 ? color.rgb(245, 245, 245) : color.rgb(12, 12, 12)
+            table.cell(roiLink, column, row, "", width=roiCellWidth, height=roiCellHeight, bgcolor=roiColor)
+if barstate.islast and not roiShow
+    table.clear(roiLink, 0, 0, 27, 17)
+// END ROI LIVE PANEL V1

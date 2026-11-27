@@ -1,0 +1,216 @@
+//@version=6
+indicator("Roi Bot · London Range Observation", overlay = true, behind_chart = false)
+
+string executionTicker = input.symbol("CME_MINI:NQZ2026", "Exact NQ execution contract")
+bool showMarks = input.bool(true, "Show observation markers")
+string zone = "Europe/London"
+bool validContract = str.match(executionTicker, "^CME_MINI:NQ[HMUZ]20[0-9]{2}$") == executionTicker
+bool enabled = chart.is_standard and timeframe.isminutes and timeframe.multiplier == 1 and validContract
+londonContractData() =>
+    var array<int> ranges = array.new_int(0)
+    var int medianTwice = na
+    var bool checkedArchive = false
+    var int firstOpenMinute = na
+    var int sampleMinutes = 0
+    var int sampleHigh = na
+    var int sampleLow = na
+    // NQZ2026 TradingView dated exports, 2026-10-26 through 2026-11-20.
+    // Each archived width includes all 30 distinct opening minutes. The
+    // snapshot becomes available at 08:30 London on its final date.
+    if not checkedArchive and ticker.standard(syminfo.tickerid) == "CME_MINI:NQZ2026" and time >= 1795163400000
+        checkedArchive := true
+        if array.size(ranges) < 20
+            ranges := array.from(324, 493, 203, 297, 269, 165, 221, 692, 469, 447,
+                 837, 340, 258, 235, 331, 244, 391, 567, 280, 301)
+            array<int> ranked = array.copy(ranges)
+            array.sort(ranked, order.ascending)
+            medianTwice := array.get(ranked, 9) + array.get(ranked, 10)
+    int londonMinute = hour(time, zone) * 60 + minute(time, zone)
+    int previousMedianTwice = medianTwice
+    if londonMinute == 480
+        firstOpenMinute := time
+        sampleMinutes := 0
+        sampleHigh := na
+        sampleLow := na
+    if londonMinute >= 480 and londonMinute < 510 and time == firstOpenMinute + sampleMinutes * 60000
+        int h = int(math.round(high * 4))
+        int l = int(math.round(low * 4))
+        sampleHigh := na(sampleHigh) ? h : math.max(sampleHigh, h)
+        sampleLow := na(sampleLow) ? l : math.min(sampleLow, l)
+        sampleMinutes += 1
+        if sampleMinutes == 30
+            int width = sampleHigh - sampleLow
+            array.push(ranges, width)
+            if array.size(ranges) > 20
+                array.shift(ranges)
+            if array.size(ranges) == 20
+                array<int> ranked = array.copy(ranges)
+                array.sort(ranked, order.ascending)
+                medianTwice := array.get(ranked, 9) + array.get(ranked, 10)
+    [time, high, low, close, previousMedianTwice, array.size(ranges)]
+
+[contractTime, contractHigh, contractLow, contractClose, confirmedMedianTwice, historyRanges] = request.security(
+     executionTicker, "1", londonContractData(), gaps = barmerge.gaps_on,
+     lookahead = barmerge.lookahead_off, calc_bars_count = 65000)
+// A carried-forward contract bar cannot contribute to the range or trigger a signal.
+bool verifiedMinute = contractTime == time and not na(contractHigh) and not na(contractLow) and not na(contractClose)
+
+var int sessionDay = na
+var int openingHigh = na
+var int openingLow = na
+var int openingMinutes = 0
+var int nextMinute = 510
+var bool openingComplete = false
+var bool wideRange = false
+var bool examinedBreak = false
+var int lastReadyClose = na
+
+varip int feedEpoch = 0
+varip int eventClose = 0
+varip int eventEmitted = 0
+varip int eventReference = 0
+varip int eventRisk = 0
+varip int eventSide = 0
+varip int eventControlled = 0
+int heartbeat = int(math.floor(timenow / 1000))
+if barstate.isrealtime and feedEpoch == 0
+    feedEpoch := heartbeat
+
+bool markLong = false
+bool markShort = false
+if enabled and barstate.isconfirmed
+    if verifiedMinute and not na(confirmedMedianTwice)
+        lastReadyClose := time_close
+    int today = year(time, zone) * 10000 + month(time, zone) * 100 + dayofmonth(time, zone)
+    int londonMinute = hour(time, zone) * 60 + minute(time, zone)
+    if na(sessionDay) or sessionDay != today
+        sessionDay := today
+        openingHigh := na
+        openingLow := na
+        openingMinutes := 0
+        nextMinute := 510
+        openingComplete := false
+        wideRange := false
+        examinedBreak := false
+
+    if londonMinute >= 480 and londonMinute < 510 and verifiedMinute
+        if londonMinute - 480 == openingMinutes
+            int h = int(math.round(contractHigh * 4))
+            int l = int(math.round(contractLow * 4))
+            openingHigh := na(openingHigh) ? h : math.max(openingHigh, h)
+            openingLow := na(openingLow) ? l : math.min(openingLow, l)
+            openingMinutes += 1
+        if openingMinutes == 30
+            int width = openingHigh - openingLow
+            openingComplete := true
+            wideRange := not na(confirmedMedianTwice) and 2 * width >= confirmedMedianTwice
+
+    if openingComplete and londonMinute >= 510 and londonMinute < 600
+        if londonMinute != nextMinute or not verifiedMinute
+            openingComplete := false
+        nextMinute := londonMinute + 1
+        if openingComplete and wideRange and not examinedBreak and londonMinute % 5 == 4
+            int reference = int(math.round(contractClose * 4))
+            int direction = reference >= openingHigh + 4 ? 1 : reference <= openingLow - 4 ? 2 : 0
+            if direction != 0
+                examinedBreak := true
+                markLong := direction == 1
+                markShort := direction == 2
+                if barstate.isrealtime
+                    int width = openingHigh - openingLow
+                    int extension = direction == 1 ? reference - openingHigh : openingLow - reference
+                    eventClose := int(math.floor(time_close / 1000))
+                    eventEmitted := heartbeat
+                    eventReference := reference
+                    eventRisk := int(math.min(160, math.max(48, math.ceil(width / 4.0))))
+                    eventSide := direction
+                    eventControlled := extension * 8 <= width ? 1 : 0
+
+plotshape(showMarks and markLong, title = "London observation LONG", style = shape.triangleup,
+     location = location.belowbar, color = color.teal, text = "LDN", size = size.tiny)
+plotshape(showMarks and markShort, title = "London observation SHORT", style = shape.triangledown,
+     location = location.abovebar, color = color.orange, text = "LDN", size = size.tiny)
+plot(historyRanges, "Verified London ranges", display = display.status_line + display.data_window)
+plot((timenow - lastReadyClose) / 1000, "Seconds since matching contract close", display = display.status_line + display.data_window)
+
+londonPut(array<int> data, int offset, int value, int count) =>
+    int remaining = value
+    for index = 0 to count - 1
+        array.set(data, offset + count - 1 - index, remaining % 256)
+        remaining := int(math.floor(remaining / 256))
+
+// ROI minute composite surface. Each Pine source keeps its native 52-byte packet.
+// Source slots 0 LH, 1 OB v6.1, 2 BRR, 3 Q24L, 4 RYS1. Slot 5 is London observation.
+// All sources must use identical geometry and only paint the perimeter, seam signature and their own slot.
+const int roiMuxColumns = 36
+const int roiMuxRows = 43
+const float roiMuxCellSize = 0.8
+
+roiMuxNew() =>
+    color transparent = color.new(color.black, 100)
+    color frame = color.rgb(230, 0, 230)
+    table panel = table.new(position.bottom_left, roiMuxColumns, roiMuxRows + 1,
+         bgcolor=transparent, frame_width=0, border_width=0)
+    // An uninitialized cell has a default size. Set every cell's geometry once.
+    for row = 0 to roiMuxRows - 1
+        for column = 0 to roiMuxColumns - 1
+            bool perimeter = column == 0 or column == roiMuxColumns - 1 or row == 0 or row == roiMuxRows - 1
+            table.cell(panel, column, row, "", width=roiMuxCellSize, height=roiMuxCellSize,
+                 bgcolor=perimeter ? frame : transparent)
+    // Clear the chart watermark without changing the dimensions of the optical grid.
+    for column = 0 to roiMuxColumns - 1
+        table.cell(panel, column, roiMuxRows, "", width=roiMuxCellSize, height=6, bgcolor=transparent)
+    // The centre seam signature identifies the combined frame independently of payloads.
+    table.cell_set_bgcolor(panel, 17, 1, color.rgb(90, 90, 90))
+    table.cell_set_bgcolor(panel, 18, 1, color.rgb(165, 165, 165))
+    table.cell_set_bgcolor(panel, 17, 2, color.rgb(165, 165, 165))
+    table.cell_set_bgcolor(panel, 18, 2, color.rgb(90, 90, 90))
+    panel
+
+roiMuxPaint(table panel, array<int> packet, int slot) =>
+    if array.size(packet) != 52 or slot < 0 or slot > 5
+        runtime.error("Invalid ROI minute composite slot or payload length")
+    int left = slot % 2 == 0 ? 1 : 19
+    int top = 1 + 14 * int(math.floor(slot / 2))
+    for row = 0 to 12
+        for column = 0 to 15
+            int cell = row * 16 + column
+            int byte = array.get(packet, int(math.floor(cell / 4)))
+            int pair = int(math.floor(byte / math.pow(4, 3 - cell % 4))) % 4
+            int gray = pair == 0 ? 12 : pair == 1 ? 90 : pair == 2 ? 165 : 245
+            table.cell_set_bgcolor(panel, left + column, top + row, color.rgb(gray, gray, gray))
+    true
+
+var table londonPanel = roiMuxNew()
+if barstate.islast and enabled
+    array<int> data = array.new_int(52, 0)
+    array.set(data, 0, 76)
+    array.set(data, 1, 79)
+    array.set(data, 2, 82)
+    array.set(data, 3, 49)
+    array.set(data, 4, 9)
+    // The requested confirmed minute can be absent between updates. Keep the
+    // transport armed while the last matching confirmed contract bar is fresh.
+    bool ready = barstate.isrealtime and not na(lastReadyClose) and timenow - lastReadyClose <= 120000
+    array.set(data, 5, ready ? 3 : 0)
+    londonPut(data, 6, 60, 2)
+    string symbol = str.replace_all(executionTicker, "CME_MINI:", "")
+    for i = 0 to 6
+        int digit = str.pos("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", str.substring(symbol, i, i + 1))
+        array.set(data, 8 + i, digit < 26 ? 65 + digit : 48 + digit - 26)
+    londonPut(data, 16, heartbeat, 4)
+    londonPut(data, 20, eventClose, 4)
+    londonPut(data, 24, eventEmitted, 4)
+    londonPut(data, 28, feedEpoch, 4)
+    londonPut(data, 32, eventReference, 4)
+    londonPut(data, 36, eventRisk, 2)
+    array.set(data, 38, eventSide)
+    array.set(data, 39, eventControlled)
+    int sum1 = 0
+    int sum2 = 0
+    for word = 0 to 22
+        sum1 := (sum1 + array.get(data, word * 2) * 256 + array.get(data, word * 2 + 1)) % 65535
+        sum2 := (sum2 + sum1) % 65535
+    londonPut(data, 46, sum1, 2)
+    londonPut(data, 48, sum2, 2)
+    roiMuxPaint(londonPanel, data, 5)

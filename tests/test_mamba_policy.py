@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from pine_scalar import ScalarPine
 
-SOURCE = (Path(__file__).resolve().parents[1] / "אינדיקטוריםTRADING VIEW" /
+SOURCE = (Path(__file__).resolve().parents[1] / "אינדיקטוריםTRADING VIEW" / "אסטרטגיות" /
           "mamba_5m_1m_signals.pine").read_text(encoding="utf-8")
 PINE = ScalarPine(SOURCE)
 

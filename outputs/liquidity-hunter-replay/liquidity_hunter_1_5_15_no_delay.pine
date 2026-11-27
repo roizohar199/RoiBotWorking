@@ -1,0 +1,219 @@
+// This Source Code Form is subject to the Mozilla Public License, v. 2.0.
+// https://mozilla.org/MPL/2.0/
+// One-minute sweep rules based on ReubenMiles's Liquidity Hunter | Clean Signals.
+// https://www.tradingview.com/script/W7ShWSPB-Liquidity-Hunter-Clean-Signals/
+
+//@version=6
+indicator("Liquidity Hunter 1-5-15 Direction", shorttitle="LH 1-5-15", overlay=true, behind_chart=false)
+
+const string NY = "America/New_York"
+const string CASH = "0930-1600:23456"
+const int STRENGTH = 5
+int closeMinuteNY = hour(time_close, NY) * 60 + minute(time_close, NY)
+bool active = barstate.isconfirmed and not na(time(timeframe.period, CASH, NY))
+bool eligible = active and closeMinuteNY <= 15 * 60 + 30
+
+if not timeframe.isminutes or timeframe.multiplier != 1 or not chart.is_standard
+    runtime.error("Use a standard 1-minute chart.")
+
+var array<float> highs = array.new_float()
+var array<float> lows = array.new_float()
+var float lastHigh = na
+var float lastLow = na
+if active
+    array.push(highs, high)
+    array.push(lows, low)
+    if array.size(highs) == STRENGTH * 2 + 1
+        float candidateHigh = array.get(highs, STRENGTH)
+        float candidateLow = array.get(lows, STRENGTH)
+        bool pivotHigh = true
+        bool pivotLow = true
+        for i = 0 to STRENGTH * 2
+            if i < STRENGTH
+                pivotHigh := pivotHigh and array.get(highs, i) <= candidateHigh
+                pivotLow := pivotLow and array.get(lows, i) >= candidateLow
+            else if i > STRENGTH
+                pivotHigh := pivotHigh and array.get(highs, i) < candidateHigh
+                pivotLow := pivotLow and array.get(lows, i) > candidateLow
+        if pivotHigh
+            lastHigh := candidateHigh
+        if pivotLow
+            lastLow := candidateLow
+        array.shift(highs)
+        array.shift(lows)
+
+bool buySweep = not na(lastLow) and low < lastLow and close > lastLow
+bool sellSweep = not na(lastHigh) and high > lastHigh and close < lastHigh
+int originalSide = eligible ? (buySweep and not sellSweep ? 1 : sellSweep and not buySweep ? -1 : 0) : 0
+
+// Aggregate exact cash-session minutes. Exclude partial higher-timeframe bars.
+closedRange(int span, bool update) =>
+    int width = span * 60000
+    int bucket = int(math.floor(time / width))
+    var int previousBucket = na
+    var int count = 0
+    var float rangeHigh = na
+    var float rangeLow = na
+    if update
+        if na(previousBucket) or bucket != previousBucket
+            previousBucket := bucket
+            count := 1
+            rangeHigh := high
+            rangeLow := low
+        else
+            count += 1
+            rangeHigh := math.max(rangeHigh, high)
+            rangeLow := math.min(rangeLow, low)
+    [update and time_close % width == 0 and count == span, rangeHigh, rangeLow]
+
+[closed5, high5, low5] = closedRange(5, active)
+[closed15, _, _] = closedRange(15, active)
+
+var array<float> recentHigh5 = array.new_float()
+var array<float> recentLow5 = array.new_float()
+var int direction5 = 0
+if closed5
+    array.push(recentHigh5, high5)
+    array.push(recentLow5, low5)
+    if array.size(recentHigh5) == 3
+        float midpoint5 = (array.max(recentHigh5) + array.min(recentLow5)) / 2
+        direction5 := close > midpoint5 ? 1 : close < midpoint5 ? -1 : 0
+        array.shift(recentHigh5)
+        array.shift(recentLow5)
+
+var float previousClose15 = na
+var int direction15 = 0
+if closed15
+    direction15 := close > previousClose15 ? 1 : close < previousClose15 ? -1 : 0
+    previousClose15 := close
+
+// Use only information known before the 1m signal candle, even when timeframes
+// close together. A passing signal retains the original signal's timestamp.
+int bias5 = nz(direction5[1], 0)
+int bias15 = nz(direction15[1], 0)
+int newSide = originalSide != 0 and originalSide == bias5 and originalSide == bias15 ? originalSide : 0
+
+plotshape(newSide == 1, "LH Long", shape.diamond, location.belowbar, color=#B689FF, size=size.small)
+plotshape(newSide == -1, "LH Short", shape.diamond, location.abovebar, color=#E9BB66, size=size.small)
+plot(bias5, "5m range direction", display=display.data_window)
+plot(bias15, "15m close direction", display=display.data_window)
+alertcondition(newSide == 1, "LH Long", "Liquidity Hunter 1-5-15 long on {{ticker}}")
+alertcondition(newSide == -1, "LH Short", "Liquidity Hunter 1-5-15 short on {{ticker}}")
+
+// BEGIN ROI LIVE PANEL V1 -- optical transport only; no strategy rule changes.
+// 52 bytes, big endian, MSB-first: RBT1/profile/flags/interval/symbol/
+// heartbeat/signal close/emitted/direction/realtime epoch/Fletcher32/reserved.
+// A fixed table remains visible when chart bars are panned or zoomed.
+// Never derive this packet from chart.left/right_visible_bar_time.
+bool roiShow = input.bool(true, "Show bot realtime signal panel", group="Bot realtime link")
+float roiCellWidth = input.float(0.9, "Link cell width (% pane)", minval=0.4, maxval=2, step=0.1, group="Bot realtime link")
+float roiCellHeight = input.float(1.3, "Link cell height (% pane)", minval=0.7, maxval=3, step=0.1, group="Bot realtime link")
+const string roiAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_!:.-/"
+varip int roiEpoch = 0
+varip int roiClose = 0
+varip int roiEmitted = 0
+varip int roiDirection = 0
+
+roiPut(array<int> data, int offset, int number, int count) =>
+    int remaining = number
+    for step = 0 to count - 1
+        array.set(data, offset + count - 1 - step, remaining % 256)
+        remaining := int(math.floor(remaining / 256))
+
+if barstate.isrealtime
+    if roiEpoch == 0
+        roiEpoch := int(math.floor(timenow / 1000))
+    // The adapter below uses EXACTLY the existing confirmed signal booleans.
+    if (newSide == 1) or (newSide == -1)
+        roiClose := int(math.floor(time_close / 1000))
+        roiEmitted := int(math.floor(timenow / 1000))
+        roiDirection := (newSide == 1) ? 1 : 2
+
+var table roiLink = table.new(position.top_right, 28, 18, bgcolor=color.black,
+     frame_width=0, border_width=0, force_overlay=false)
+// Repaint on every realtime execution: Pine rolls table drawings back between
+// ticks. A varip redraw throttle would survive rollback while the table would not.
+if barstate.islast and roiShow
+    array<int> roiBytes = array.new_int(52, 0)
+    array.set(roiBytes, 0, 82)
+    array.set(roiBytes, 1, 66)
+    array.set(roiBytes, 2, 84)
+    array.set(roiBytes, 3, 49)
+    array.set(roiBytes, 4, 3)
+    // tickerid can be an extended JSON identifier (session/adjustment data).
+    // Transport the canonical exchange:symbol while retaining chart.is_standard.
+    string roiTicker = ticker.standard(syminfo.tickerid)
+    bool roiSymbolOK = str.length(roiTicker) >= 1 and str.length(roiTicker) <= 20
+    array.set(roiBytes, 8, str.length(roiTicker))
+    for index = 0 to math.min(19, str.length(roiTicker) - 1)
+        int letter = str.pos(roiAlphabet, str.substring(roiTicker, index, index + 1))
+        if na(letter)
+            roiSymbolOK := false
+        else
+            array.set(roiBytes, 9 + index, letter + 1)
+    array.set(roiBytes, 5, barstate.isrealtime and chart.is_standard and roiSymbolOK ? 3 : 0)
+    roiPut(roiBytes, 6, int(timeframe.in_seconds()), 2)
+    roiPut(roiBytes, 29, int(math.floor(timenow / 1000)), 4)
+    roiPut(roiBytes, 33, roiClose, 4)
+    roiPut(roiBytes, 37, roiEmitted, 4)
+    array.set(roiBytes, 41, roiDirection)
+    roiPut(roiBytes, 42, roiEpoch, 4)
+    int roiSum1 = 0
+    int roiSum2 = 0
+    for word = 0 to 22
+        roiSum1 := (roiSum1 + array.get(roiBytes, word * 2) * 256 + array.get(roiBytes, word * 2 + 1)) % 65535
+        roiSum2 := (roiSum2 + roiSum1) % 65535
+    roiPut(roiBytes, 46, roiSum1, 2)
+    roiPut(roiBytes, 48, roiSum2, 2)
+    for row = 0 to 17
+        for column = 0 to 27
+            bool frameCell = row == 0 or row == 17 or column == 0 or column == 27
+            color roiColor = color.rgb(230, 0, 230)
+            if not frameCell
+                int bitIndex = (row - 1) * 26 + column - 1
+                int byteValue = array.get(roiBytes, int(math.floor(bitIndex / 8)))
+                int bitValue = int(math.floor(byteValue / math.pow(2, 7 - bitIndex % 8))) % 2
+                roiColor := bitValue == 1 ? color.rgb(245, 245, 245) : color.rgb(12, 12, 12)
+            table.cell(roiLink, column, row, "", width=roiCellWidth, height=roiCellHeight, bgcolor=roiColor)
+if barstate.islast and not roiShow
+    table.clear(roiLink, 0, 0, 27, 17)
+// END ROI LIVE PANEL V1
+
+// BEGIN LH STATUS ROW -- human display of the last confirmed 1m evaluation.
+bool lhShowStatus = input.bool(true, "Show LH status row", group="LH status")
+var table lhStatus = table.new(position.bottom_center, 4, 1)
+bool lhEntryWindow = not na(time(timeframe.period, CASH, NY)) and closeMinuteNY <= 15 * 60 + 30
+
+lhDirectionText(int side) =>
+    side == 1 ? "L" : side == -1 ? "S" : "—"
+
+if barstate.islast
+    if lhShowStatus
+        int minuteSide = barstate.isconfirmed ? originalSide : nz(originalSide[1], 0)
+        int fiveSide = barstate.isconfirmed ? bias5 : nz(bias5[1], 0)
+        int fifteenSide = barstate.isconfirmed ? bias15 : nz(bias15[1], 0)
+        int entrySide = barstate.isconfirmed ? newSide : nz(newSide[1], 0)
+        bool inWindow = barstate.isconfirmed ? eligible : eligible[1]
+        bool bothSweeps = barstate.isconfirmed ? buySweep and sellSweep : buySweep[1] and sellSweep[1]
+        bool noPivots = barstate.isconfirmed ? na(lastHigh) and na(lastLow) : na(lastHigh[1]) and na(lastLow[1])
+        string minuteText = not lhEntryWindow ? "Off" : bothSweeps ? "Both" : lhDirectionText(minuteSide)
+        string status = switch
+            not lhEntryWindow => "Outside entry hours"
+            not inWindow => "Wait 1m close"
+            entrySide == 1 => "Long signal"
+            entrySide == -1 => "Short signal"
+            bothSweeps => "Need one-sided sweep"
+            noPivots => "Wait swing levels"
+            minuteSide == 0 => "Wait 1m sweep"
+            minuteSide != fiveSide and minuteSide != fifteenSide => "Need 5m + 15m " + lhDirectionText(minuteSide)
+            minuteSide != fiveSide => "Need 5m " + lhDirectionText(minuteSide)
+            => "Need 15m " + lhDirectionText(minuteSide)
+        color background = color.new(#1D242E, 14)
+        color statusColor = entrySide == 1 ? #B689FF : entrySide == -1 ? #E9BB66 : #DDE3EC
+        table.cell(lhStatus, 0, 0, " LH 1m " + minuteText + " ", text_color=#DDE3EC, text_size=size.tiny, bgcolor=background)
+        table.cell(lhStatus, 1, 0, " 5m " + lhDirectionText(fiveSide) + " ", text_color=#DDE3EC, text_size=size.tiny, bgcolor=background)
+        table.cell(lhStatus, 2, 0, " 15m " + lhDirectionText(fifteenSide) + " ", text_color=#DDE3EC, text_size=size.tiny, bgcolor=background)
+        table.cell(lhStatus, 3, 0, " | " + status + " ", text_color=statusColor, text_size=size.tiny, bgcolor=background, tooltip="Last closed 1-minute candle. L = long, S = short.")
+    else
+        table.clear(lhStatus, 0, 0, 3, 0)
+// END LH STATUS ROW

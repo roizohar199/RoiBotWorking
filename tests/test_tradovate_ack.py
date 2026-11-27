@@ -5,7 +5,7 @@ import tempfile
 import threading
 import unittest
 from dataclasses import replace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from position_guard import AccountMonitor, AccountView, PositionGate, parse_view, EMPTY
 
@@ -119,6 +119,53 @@ class TradovateActivityTests(unittest.TestCase):
         self.assertFalse(self.gate.observe(self.view()))
         self.assertEqual(self.gate.phase, "pending")
 
+    def test_click_and_unchanged_flat_do_not_acknowledge_an_order(self):
+        self.gate.mark_order_dispatch()
+        for _ in range(3):
+            self.monitor._publish(self.view())
+            self.assertFalse(self.gate.observe(self.monitor.latest))
+        self.assertIsNone(self.gate.order_acknowledgment)
+        self.assertEqual(json.loads(self.path.read_text())["phase"], "pending")
+
+    def test_matching_post_dispatch_activity_is_latched_with_its_observation(self):
+        self.gate.mark_order_dispatch()
+        foreign = self.view("open", account="other")
+        self.monitor._publish(foreign)
+        self.gate.observe(self.view())
+        self.assertIsNone(self.gate.order_acknowledgment)
+        activity = self.view("unknown", working_orders=2)
+        self.monitor._publish(activity)
+        self.monitor._publish(self.view())
+        self.assertFalse(self.gate.observe(self.monitor.latest))
+        ack = self.gate.order_acknowledgment
+        self.assertEqual((ack.source, ack.view), ("working_orders", activity))
+        self.assertTrue(self.gate.observe(self.view()))
+        self.assertTrue(self.gate.claim())
+        self.assertIsNone(self.gate.order_acknowledgment)
+
+    def test_pre_dispatch_open_position_can_block_but_cannot_confirm_the_click(self):
+        old = self.view("open")
+        self.gate.mark_order_dispatch()
+        self.monitor._publish(old)
+        self.assertFalse(self.gate.observe(self.monitor.latest))
+        self.assertIsNone(self.gate.order_acknowledgment)
+
+    def test_unrelated_late_activity_does_not_confirm_the_click(self):
+        self.gate.mark_order_dispatch()
+        self.now += 6
+        self.monitor._publish(self.view("open"))
+        self.assertFalse(self.gate.observe(self.monitor.latest))
+        self.assertIsNone(self.gate.order_acknowledgment)
+
+    def test_abort_releases_only_when_no_dispatch_was_attempted(self):
+        self.gate.cancel_undispatched_claim()
+        self.assertEqual(self.gate.phase, "flat")
+        self.gate.observe(self.view())
+        self.assertTrue(self.gate.claim())
+        self.gate.mark_order_dispatch()
+        self.gate.cancel_undispatched_claim()
+        self.assertEqual(self.gate.phase, "pending")
+
     def test_duplicate_positive_reads_are_latched_only_once(self):
         self.monitor._publish(self.view("open", working_orders=2))
         self.monitor._publish(self.view("open", working_orders=2))
@@ -186,3 +233,17 @@ class FreshEntryGenerationTests(unittest.TestCase):
         view = monitor.fresh(timeout=.001)
         self.assertEqual(view.position, "unknown")
         self.assertIn("timed out", view.reason)
+
+    def test_cold_read_gets_longer_budget_but_signal_reads_keep_normal_timeout(self):
+        monitor = AccountMonitor(CFG)
+        with patch.object(monitor.condition, "wait_for", return_value=False) as wait:
+            monitor.fresh()
+            self.assertEqual(wait.call_args.kwargs["timeout"], 8.0)
+            monitor._publish(AccountView(100), monitor.request_generation)
+            monitor.fresh()
+            self.assertEqual(wait.call_args.kwargs["timeout"], 2.0)
+
+    def test_worker_failure_returns_its_reason_instead_of_hiding_it_as_timeout(self):
+        monitor = AccountMonitor(CFG)
+        monitor.failure = AccountView(100, reason="Account monitor failed: unavailable")
+        self.assertIs(monitor.fresh(), monitor.failure)

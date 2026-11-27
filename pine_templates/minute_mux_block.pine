@@ -1,0 +1,41 @@
+// ROI minute composite surface. Each Pine source keeps its native 52-byte packet.
+// Source slots 0 LH, 1 OB v6.1, 2 BRR, 3 Q24L, 4 RYS1. Slot 5 is unused.
+// All sources must use identical geometry and only paint the perimeter, seam signature and their own slot.
+const int roiMuxColumns = 36
+const int roiMuxRows = 43
+const float roiMuxCellSize = 0.8
+
+roiMuxNew() =>
+    color transparent = color.new(color.black, 100)
+    color frame = color.rgb(230, 0, 230)
+    table panel = table.new(position.bottom_left, roiMuxColumns, roiMuxRows + 1,
+         bgcolor=transparent, frame_width=0, border_width=0)
+    // An uninitialized cell has a default size. Set every cell's geometry once.
+    for row = 0 to roiMuxRows - 1
+        for column = 0 to roiMuxColumns - 1
+            bool perimeter = column == 0 or column == roiMuxColumns - 1 or row == 0 or row == roiMuxRows - 1
+            table.cell(panel, column, row, "", width=roiMuxCellSize, height=roiMuxCellSize,
+                 bgcolor=perimeter ? frame : transparent)
+    // Clear the chart watermark without changing the dimensions of the optical grid.
+    for column = 0 to roiMuxColumns - 1
+        table.cell(panel, column, roiMuxRows, "", width=roiMuxCellSize, height=6, bgcolor=transparent)
+    // The centre seam signature identifies the combined frame independently of payloads.
+    table.cell_set_bgcolor(panel, 17, 1, color.rgb(90, 90, 90))
+    table.cell_set_bgcolor(panel, 18, 1, color.rgb(165, 165, 165))
+    table.cell_set_bgcolor(panel, 17, 2, color.rgb(165, 165, 165))
+    table.cell_set_bgcolor(panel, 18, 2, color.rgb(90, 90, 90))
+    panel
+
+roiMuxPaint(table panel, array<int> packet, int slot) =>
+    if array.size(packet) != 52 or slot < 0 or slot > 4
+        runtime.error("Invalid ROI minute composite slot or payload length")
+    int left = slot % 2 == 0 ? 1 : 19
+    int top = 1 + 14 * int(math.floor(slot / 2))
+    for row = 0 to 12
+        for column = 0 to 15
+            int cell = row * 16 + column
+            int byte = array.get(packet, int(math.floor(cell / 4)))
+            int pair = int(math.floor(byte / math.pow(4, 3 - cell % 4))) % 4
+            int gray = pair == 0 ? 12 : pair == 1 ? 90 : pair == 2 ? 165 : 245
+            table.cell_set_bgcolor(panel, left + column, top + row, color.rgb(gray, gray, gray))
+    true

@@ -1,0 +1,535 @@
+//@version=6
+indicator("ROI Research · Mamba / ICT NY / 15M Sweep", shorttitle="ROI Research 3", overlay=true, behind_chart=false, max_labels_count=500)
+
+// Signal-only companion for the three original research rules. Prices are integer 0.25 ticks.
+// Market entry is for the first minute after confirmation. The bot owns orders and exits.
+const string NY = "America/New_York"
+const int MINUTE_MS = 60000
+const int HOUR_MS = 60 * MINUTE_MS
+
+bool showPanel = input.bool(true, "Show bot panel")
+bool showMarks = input.bool(false, "Show M / I / T signal markers")
+float cellWidth = input.float(0.9, "Cell width (% of pane)", minval=0.5, maxval=2.0, step=0.1)
+float cellHeight = input.float(1.0, "Cell height (% of pane)", minval=0.7, maxval=2.0, step=0.1)
+
+type Candle
+    int start
+    int openTicks
+    int highTicks
+    int lowTicks
+    int closeTicks
+
+type Pivot
+    int start
+    int price
+
+type Zone
+    int center
+    float width
+    int born
+    int touches
+    int lastTouch
+
+type BiasState
+    int index = -1
+    int side = 0
+    int biasIndex = -6
+    float atr = na
+    int seedRange = 0
+    Zone support = na
+    Zone resistance = na
+
+type Breakout
+    int side
+    int pivotTime
+    int origin
+    bool horizontal
+    Pivot earlierLevel
+    Pivot latestLevel
+    int protection
+
+type Sweep
+    int side
+    int extreme
+    int trigger
+    int start
+
+type SweepState
+    Pivot support = na
+    Pivot resistance = na
+    Sweep active = na
+
+type Event
+    int confirmed = 0
+    int side = 0
+    int stop = 0
+
+f_nyTime(int instant, int hh, int mm) =>
+    timestamp(NY, year(instant, NY), month(instant, NY), dayofmonth(instant, NY), hh, mm)
+
+f_price(float price) =>
+    int(math.round(price * 4))
+
+f_append(array<Candle> tape, Candle bar, int capacity) =>
+    array.push(tape, bar)
+    if array.size(tape) > capacity
+        array.shift(tape)
+    true
+
+f_appendPivot(array<Pivot> pivots, Pivot pivot) =>
+    array.push(pivots, pivot)
+    if array.size(pivots) > 2
+        array.shift(pivots)
+    true
+
+f_extreme(Candle bar, int side) =>
+    side == 1 ? bar.lowTicks : bar.highTicks
+
+// Pivot comparisons preserve the research's asymmetric equal-high/low handling.
+f_isPivot(array<Candle> bars, int last, int left, int right, int side, int stepMs) =>
+    int center = last - right
+    int begin = center - left
+    bool pivot = false
+    if begin >= 0 and last < array.size(bars)
+        Candle startBar = array.get(bars, begin)
+        Candle endBar = array.get(bars, last)
+        if endBar.start - startBar.start == (left + right) * stepMs
+            Candle centerBar = array.get(bars, center)
+            int price = side * f_extreme(centerBar, side)
+            pivot := true
+            for idx = begin to center - 1
+                pivot := pivot and price <= side * f_extreme(array.get(bars, idx), side)
+            for idx = center + 1 to last
+                pivot := pivot and price < side * f_extreme(array.get(bars, idx), side)
+    pivot
+
+// Aggregate complete clock-aligned groups of confirmed 1m candles, as the offline engine does.
+f_aggregate(array<Candle> bars, int count) =>
+    int last = array.size(bars) - 1
+    int first = last - count + 1
+    Candle combined = na
+    if first >= 0
+        Candle fromBar = array.get(bars, first)
+        Candle toBar = array.get(bars, last)
+        if fromBar.start % (count * MINUTE_MS) == 0 and toBar.start - fromBar.start == (count - 1) * MINUTE_MS
+            int highTicks = fromBar.highTicks
+            int lowTicks = fromBar.lowTicks
+            for idx = first + 1 to last
+                Candle current = array.get(bars, idx)
+                highTicks := math.max(highTicks, current.highTicks)
+                lowTicks := math.min(lowTicks, current.lowTicks)
+            combined := Candle.new(fromBar.start, fromBar.openTicks, highTicks, lowTicks, toBar.closeTicks)
+    combined
+
+// Mamba 5M/1M · 1 rejection. The original run used one qualifying touch and stop 1 tick beyond correction.
+f_bias5(BiasState state, array<Candle> bars) =>
+    int last = array.size(bars) - 1
+    Candle current = array.get(bars, last)
+    int previousClose = current.openTicks
+    if last > 0
+        Candle previous = array.get(bars, last - 1)
+        previousClose := previous.closeTicks
+    int trueRange = math.max(current.highTicks - current.lowTicks, math.abs(current.highTicks - previousClose), math.abs(current.lowTicks - previousClose))
+    float priorAtr = state.atr
+    state.index += 1
+    if not na(priorAtr)
+        state.atr := (13 * priorAtr + trueRange) / 14
+    else
+        state.seedRange += trueRange
+        if state.index == 13
+            state.atr := state.seedRange / 14.0
+    int reacted = 0
+    int reactionCount = 0
+    for which = 0 to 1
+        int side = which == 0 ? 1 : -1
+        Zone zone = which == 0 ? state.support : state.resistance
+        if not na(zone) and (side * (current.closeTicks - zone.center) < -zone.width or state.index - zone.born > 36)
+            zone := na
+            if state.side == side
+                state.side := 0
+        bool seededNow = false
+        if not na(priorAtr) and f_isPivot(bars, last, 2, 1, side, 5 * MINUTE_MS)
+            Candle pivotBar = array.get(bars, last - 1)
+            int price = f_extreme(pivotBar, side)
+            if na(zone) or (math.abs(price - zone.center) > zone.width and (zone.touches < 1 or state.index - zone.lastTouch >= 6))
+                float width = math.max(1.0, 0.20 * priorAtr)
+                bool seeded = side * (pivotBar.closeTicks - price) > width
+                zone := Zone.new(price, width, state.index, seeded ? 1 : 0, seeded ? state.index - 1 : -1)
+                seededNow := seeded and side * (current.closeTicks - price) > width
+        if not na(zone)
+            int outside = f_extreme(current, side)
+            int inside = f_extreme(current, -side)
+            bool wick = side * (outside - zone.center) <= zone.width and side * (inside - zone.center) >= -zone.width and side * (current.openTicks - zone.center) >= -zone.width and side * (current.closeTicks - zone.center) > zone.width and state.index - zone.lastTouch >= 1
+            if wick
+                zone.touches += 1
+                zone.lastTouch := state.index
+            if (wick or seededNow) and zone.touches >= 1
+                reacted := side
+                reactionCount += 1
+        if which == 0
+            state.support := zone
+        else
+            state.resistance := zone
+    if reactionCount > 0
+        state.side := reactionCount == 1 ? reacted : 0
+        state.biasIndex := state.index
+    if state.index - state.biasIndex >= 6
+        state.side := 0
+    state.side
+
+f_breakout(array<Pivot> correction, array<Pivot> levels, int side, int at) =>
+    Breakout result = na
+    if array.size(correction) == 2 and array.size(levels) == 2
+        Pivot latest = array.get(correction, 1)
+        Pivot earlier = array.get(correction, 0)
+        Pivot latestLevel = array.get(levels, 1)
+        Pivot earlierLevel = array.get(levels, 0)
+        int origin = math.min(latest.start, latestLevel.start)
+        int change = side * (latestLevel.price - earlierLevel.price)
+        if at - origin <= 30 * MINUTE_MS and latest.start > latestLevel.start and side * (latest.price - earlier.price) > 0 and change != 0
+            result := Breakout.new(side, latest.start, origin, change > 0, earlierLevel, latestLevel, latest.price)
+    result
+
+f_distance(Breakout setup, int price, int at) =>
+    Pivot latest = setup.latestLevel
+    Pivot earlier = setup.earlierLevel
+    // Seconds avoid millisecond products while preserving the research's ratio.
+    float projected = latest.price
+    if not setup.horizontal
+        projected += (latest.price - earlier.price) * ((at - latest.start) / 1000) / ((latest.start - earlier.start) / 1000)
+    setup.side * (price - projected) - 1
+
+f_canLock(Breakout setup, int used, int previousClose, int at) =>
+    not na(setup) and setup.pivotTime > used and f_distance(setup, previousClose, at) <= 0 and setup.side * (previousClose - setup.protection) > 0
+
+// First unconsumed overnight sweep/rejection, one per session, 9:30–11:00 NY.
+f_rejection(Candle current, int highLevel, int lowLevel) =>
+    bool sweptHigh = current.highTicks > highLevel
+    bool sweptLow = current.lowTicks < lowLevel
+    int direction = 0
+    if sweptHigh and not sweptLow and current.closeTicks < highLevel and current.closeTicks < current.openTicks
+        direction := -1
+    else if sweptLow and not sweptHigh and current.closeTicks > lowLevel and current.closeTicks > current.openTicks
+        direction := 1
+    direction
+
+// Tradexsayan 15M setup. Track independent levels and consume a swept level immediately.
+f_sweep15(SweepState state, array<Candle> bars, int cashOpen, int cashClose) =>
+    int last = array.size(bars) - 1
+    Candle current = array.get(bars, last)
+    for which = 0 to 1
+        int side = which == 0 ? 1 : -1
+        if f_isPivot(bars, last - 1, 2, 1, side, 15 * MINUTE_MS)
+            Candle pivotBar = array.get(bars, last - 2)
+            Pivot pivot = Pivot.new(pivotBar.start, f_extreme(pivotBar, side))
+            if side == 1
+                state.support := pivot
+            else
+                state.resistance := pivot
+    Event signal = na
+    int available = current.start + 15 * MINUTE_MS
+    if current.start >= cashOpen and available < cashClose
+        Sweep active = state.active
+        if not na(active)
+            Candle previous = array.get(bars, last - 1)
+            if current.start - active.start > 45 * MINUTE_MS or current.start - previous.start != 15 * MINUTE_MS or active.side * (f_extreme(current, active.side) - active.extreme) < 0
+                active := na
+        if na(active) and not na(state.support) and not na(state.resistance)
+            for which = 0 to 1
+                int side = which == 0 ? 1 : -1
+                Pivot swept = side == 1 ? state.support : state.resistance
+                Pivot trigger = side == 1 ? state.resistance : state.support
+                int extreme = f_extreme(current, side)
+                if swept.start < trigger.start and current.start - swept.start <= 4 * HOUR_MS and side * (extreme - swept.price) < 0 and side * (current.closeTicks - swept.price) > 0
+                    active := Sweep.new(side, extreme, trigger.price, current.start)
+                    if side == 1
+                        state.support := na
+                    else
+                        state.resistance := na
+                    break
+        if not na(active) and active.side * (current.closeTicks - active.trigger) > 0
+            signal := Event.new(available, active.side, active.extreme - active.side)
+            active := na
+        state.active := active
+    signal
+
+// The same dated-source implementation is used on direct and continuous hosts.
+// All inputs use [1] inside request.security. It never reads a developing candle or uses barstate in that context.
+f_core() =>
+    var int activeSession = 0
+    var bool warm = false
+    var array<Candle> minutes = array.new<Candle>()
+    var array<Candle> five = array.new<Candle>()
+    var array<Candle> fifteen = array.new<Candle>()
+    var array<Pivot> support = array.new<Pivot>()
+    var array<Pivot> resistance = array.new<Pivot>()
+    var BiasState bias = BiasState.new()
+    var SweepState sweep = SweepState.new()
+    var Breakout locked = na
+    var int usedLong = -1
+    var int usedShort = -1
+    var int overnightHigh = na
+    var int overnightLow = na
+    var bool highAvailable = true
+    var bool lowAvailable = true
+    var bool ictConsumed = false
+    var Event mamba = Event.new()
+    var Event ict = Event.new()
+    var Event tradex = Event.new()
+
+    if not na(time[1])
+        int at = time[1]
+        bool evening = hour(at, NY) >= 18
+        int sessionStart = f_nyTime(evening ? at : at - 24 * HOUR_MS, 18, 0)
+        int tradingDate = evening ? at + 12 * HOUR_MS : at
+        int cashOpen = f_nyTime(tradingDate, 9, 30)
+        int cashClose = f_nyTime(tradingDate, 16, 0)
+        int weekday = dayofweek(cashOpen, NY)
+        if sessionStart != activeSession
+            activeSession := sessionStart
+            // Fail closed on charts lacking overnight data or if the script loaded mid-session.
+            warm := at == sessionStart and weekday >= dayofweek.monday and weekday <= dayofweek.friday
+            array.clear(minutes)
+            array.clear(five)
+            array.clear(fifteen)
+            array.clear(support)
+            array.clear(resistance)
+            bias := BiasState.new()
+            sweep := SweepState.new()
+            locked := na
+            usedLong := -1
+            usedShort := -1
+            overnightHigh := na
+            overnightLow := na
+            highAvailable := true
+            lowAvailable := true
+            ictConsumed := false
+            mamba := Event.new()
+            ict := Event.new()
+            tradex := Event.new()
+
+        Candle current = Candle.new(at, f_price(open[1]), f_price(high[1]), f_price(low[1]), f_price(close[1]))
+        bool nextObserved = time == at + MINUTE_MS
+        int previousIndex = array.size(minutes) - 1
+        if previousIndex >= 0
+            Candle priorBar = array.get(minutes, previousIndex)
+            for which = 0 to 1
+                int side = which == 0 ? 1 : -1
+                if f_isPivot(minutes, previousIndex, 2, 2, side, MINUTE_MS)
+                    Candle pivotBar = array.get(minutes, previousIndex - 2)
+                    f_appendPivot(side == 1 ? support : resistance, Pivot.new(pivotBar.start, f_extreme(pivotBar, side)))
+            Breakout longBreak = f_breakout(support, resistance, 1, at)
+            Breakout shortBreak = f_breakout(resistance, support, -1, at)
+            if not na(locked)
+                Breakout opposite = locked.side == 1 ? shortBreak : longBreak
+                bool oppositeNewer = not na(opposite) and opposite.pivotTime > locked.pivotTime
+                if at - locked.origin > 30 * MINUTE_MS or at != priorBar.start + MINUTE_MS or oppositeNewer
+                    locked := na
+            if na(locked)
+                if f_canLock(longBreak, usedLong, priorBar.closeTicks, at)
+                    locked := longBreak
+                    usedLong := locked.pivotTime
+                else if f_canLock(shortBreak, usedShort, priorBar.closeTicks, at)
+                    locked := shortBreak
+                    usedShort := locked.pivotTime
+            if not na(locked)
+                if locked.side * (current.closeTicks - locked.protection) <= 0
+                    locked := na
+                else if f_distance(locked, current.closeTicks, at) > 0
+                    if warm and bias.side == locked.side and cashOpen <= at and at + MINUTE_MS < cashClose and nextObserved
+                        mamba := Event.new(at + MINUTE_MS, locked.side, locked.protection - locked.side)
+                    locked := na
+
+        if cashOpen - 16 * HOUR_MS <= at and at < cashOpen
+            overnightHigh := na(overnightHigh) ? current.highTicks : math.max(overnightHigh, current.highTicks)
+            overnightLow := na(overnightLow) ? current.lowTicks : math.min(overnightLow, current.lowTicks)
+
+        f_append(minutes, current, 15)
+        Candle fiveBar = f_aggregate(minutes, 5)
+        if not na(fiveBar)
+            f_append(five, fiveBar, 4)
+            f_bias5(bias, five)
+            int cutoff = math.min(cashOpen + 90 * MINUTE_MS, cashClose)
+            if warm and not ictConsumed and not na(overnightHigh) and fiveBar.start >= cashOpen and fiveBar.start < cutoff
+                int side = f_rejection(fiveBar, overnightHigh, overnightLow)
+                int available = fiveBar.start + 5 * MINUTE_MS
+                if available < cutoff and ((side == 1 and lowAvailable) or (side == -1 and highAvailable))
+                    ictConsumed := true
+                    if nextObserved
+                        ict := Event.new(available, side, f_extreme(fiveBar, side) - side)
+                highAvailable := highAvailable and fiveBar.highTicks <= overnightHigh
+                lowAvailable := lowAvailable and fiveBar.lowTicks >= overnightLow
+
+        Candle fifteenBar = f_aggregate(minutes, 15)
+        if not na(fifteenBar)
+            f_append(fifteen, fifteenBar, 6)
+            Event signal = f_sweep15(sweep, fifteen, cashOpen, cashClose)
+            if warm and not na(signal) and nextObserved
+                tradex := signal
+
+    [time, syminfo.mintick, activeSession, warm, mamba.confirmed, mamba.side, mamba.stop, ict.confirmed, ict.side, ict.stop, tradex.confirmed, tradex.side, tradex.stop]
+
+string chartSymbol = ticker.standard(syminfo.tickerid)
+bool continuous = chartSymbol == "CME_MINI:" + syminfo.root + "1!"
+string underlying = syminfo.current_contract
+// The exchange prefix may be absent from the underlying contract returned on a continuous chart.
+string qualified = na(underlying) or underlying == "" ? "" : str.contains(underlying, ":") ? underlying : syminfo.prefix + ":" + underlying
+string actualSymbol = continuous ? (qualified == "" ? "" : ticker.standard(qualified)) : chartSymbol
+bool dated = str.match(actualSymbol, "^CME_MINI:M?NQ[HMUZ]20[0-9]{2}$") == actualSymbol
+bool onMinute = chart.is_standard and timeframe.in_seconds() == 60
+// A valid dated market is the only source requested. Standard ticker IDs use the native futures session.
+[sourceTime, sourceTick, sessionOpen, warmed, mAt, mSide, mStop, iAt, iSide, iStop, tAt, tSide, tStop] = request.security(dated and onMinute ? actualSymbol : "CME_MINI:NQ1!", "1", f_core(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)
+bool aligned = dated and onMinute and sourceTick == 0.25 and sourceTime == time and warmed
+
+// Public Data Window fields also allow historical minute-by-minute parity checks.
+plot(aligned and mAt == time ? mSide : na, "Mamba direction", display=display.data_window)
+plot(aligned and mAt == time ? mStop : na, "Mamba stop ticks", display=display.data_window)
+plot(aligned and iAt == time ? iSide : na, "ICT NY direction", display=display.data_window)
+plot(aligned and iAt == time ? iStop : na, "ICT NY stop ticks", display=display.data_window)
+plot(aligned and tAt == time ? tSide : na, "15M sweep direction", display=display.data_window)
+plot(aligned and tAt == time ? tStop : na, "15M sweep stop ticks", display=display.data_window)
+
+bool mMark = showMarks and aligned and mAt == time
+bool iMark = showMarks and aligned and iAt == time
+bool tMark = showMarks and aligned and tAt == time
+bool mLong = mMark and mSide == 1
+bool iLong = iMark and iSide == 1
+bool tLong = tMark and tSide == 1
+bool mShort = mMark and mSide == -1
+bool iShort = iMark and iSide == -1
+bool tShort = tMark and tSide == -1
+int longCount = (mLong ? 1 : 0) + (iLong ? 1 : 0) + (tLong ? 1 : 0)
+int shortCount = (mShort ? 1 : 0) + (iShort ? 1 : 0) + (tShort ? 1 : 0)
+
+// Anchor to the wick using TradingView's bar-relative placement at every zoom.
+plotshape(mLong and longCount == 1, "Mamba Long", shape.circle, location.belowbar, color.aqua, text="M", textcolor=color.white, size=size.tiny)
+plotshape(mShort and shortCount == 1, "Mamba Short", shape.circle, location.abovebar, color.orange, text="M", textcolor=color.white, size=size.tiny)
+plotshape(iLong and longCount == 1, "ICT NY Long", shape.square, location.belowbar, color.aqua, text="I", textcolor=color.white, size=size.tiny)
+plotshape(iShort and shortCount == 1, "ICT NY Short", shape.square, location.abovebar, color.orange, text="I", textcolor=color.white, size=size.tiny)
+plotshape(tLong and longCount == 1, "15M Sweep Long", shape.diamond, location.belowbar, color.aqua, text="T", textcolor=color.white, size=size.tiny)
+plotshape(tShort and shortCount == 1, "15M Sweep Short", shape.diamond, location.abovebar, color.orange, text="T", textcolor=color.white, size=size.tiny)
+
+f_groupedMarks(bool m, bool i, bool t) =>
+    str.trim((m ? "● M  " : "") + (i ? "■ I  " : "") + (t ? "◆ T" : ""))
+
+if longCount > 1
+    label.new(bar_index, na, f_groupedMarks(mLong, iLong, tLong), yloc=yloc.belowbar,
+         color=color(na), style=label.style_label_up, textcolor=color.aqua, size=size.tiny)
+if shortCount > 1
+    label.new(bar_index, na, f_groupedMarks(mShort, iShort, tShort), yloc=yloc.abovebar,
+         color=color(na), style=label.style_label_down, textcolor=color.orange, size=size.tiny)
+
+// RYS1: header, ASCII exchange ticker, 3 independent side/time/structural-stop records,
+// Fletcher-32. Market targets are fill-relative, so 3R/2R/2R is a fixed route property.
+f_put(array<int> bytes, int offset, int number, int length) =>
+    int remaining = number
+    for step = 0 to length - 1
+        array.set(bytes, offset + length - 1 - step, remaining % 256)
+        remaining := int(math.floor(remaining / 256))
+    true
+
+f_ascii(string char) =>
+    int alpha = str.pos("ABCDEFGHIJKLMNOPQRSTUVWXYZ", char)
+    int digit = str.pos("0123456789", char)
+    char == ":" ? 58 : char == "_" ? 95 : not na(alpha) ? 65 + alpha : not na(digit) ? 48 + digit : 0
+
+f_event(array<int> bytes, int offset, int at, int side, int stop, int epoch, int armed) =>
+    int ageMinutes = int((at - epoch) / MINUTE_MS)
+    if at >= armed and ageMinutes > 0 and ageMinutes < 16384 and stop > 0 and stop <= 16777215 and (side == 1 or side == -1)
+        f_put(bytes, offset, (side == 1 ? 1 : 2) * 16384 + ageMinutes, 2)
+        f_put(bytes, offset + 2, stop, 3)
+    true
+
+varip int armedAt = 0
+if barstate.isrealtime and armedAt == 0
+    armedAt := int(math.floor(timenow / 1000)) * 1000
+
+// ROI minute composite surface. Each Pine source keeps its native 52-byte packet.
+// Source slots 0 LH, 1 OB v6.1, 2 BRR, 3 Q24L, 4 RYS1. Slot 5 is unused.
+// All sources must use identical geometry and only paint the perimeter, seam signature and their own slot.
+const int roiMuxColumns = 36
+const int roiMuxRows = 43
+const float roiMuxCellSize = 0.8
+
+roiMuxNew() =>
+    color transparent = color.new(color.black, 100)
+    color frame = color.rgb(230, 0, 230)
+    table panel = table.new(position.bottom_left, roiMuxColumns, roiMuxRows + 1,
+         bgcolor=transparent, frame_width=0, border_width=0)
+    // An uninitialized cell has a default size. Set every cell's geometry once.
+    for row = 0 to roiMuxRows - 1
+        for column = 0 to roiMuxColumns - 1
+            bool perimeter = column == 0 or column == roiMuxColumns - 1 or row == 0 or row == roiMuxRows - 1
+            table.cell(panel, column, row, "", width=roiMuxCellSize, height=roiMuxCellSize,
+                 bgcolor=perimeter ? frame : transparent)
+    // Clear the chart watermark without changing the dimensions of the optical grid.
+    for column = 0 to roiMuxColumns - 1
+        table.cell(panel, column, roiMuxRows, "", width=roiMuxCellSize, height=6, bgcolor=transparent)
+    // The centre seam signature identifies the combined frame independently of payloads.
+    table.cell_set_bgcolor(panel, 17, 1, color.rgb(90, 90, 90))
+    table.cell_set_bgcolor(panel, 18, 1, color.rgb(165, 165, 165))
+    table.cell_set_bgcolor(panel, 17, 2, color.rgb(165, 165, 165))
+    table.cell_set_bgcolor(panel, 18, 2, color.rgb(90, 90, 90))
+    panel
+
+roiMuxPaint(table panel, array<int> packet, int slot) =>
+    if array.size(packet) != 52 or slot < 0 or slot > 4
+        runtime.error("Invalid ROI minute composite slot or payload length")
+    int left = slot % 2 == 0 ? 1 : 19
+    int top = 1 + 14 * int(math.floor(slot / 2))
+    for row = 0 to 12
+        for column = 0 to 15
+            int cell = row * 16 + column
+            int byte = array.get(packet, int(math.floor(cell / 4)))
+            int pair = int(math.floor(byte / math.pow(4, 3 - cell % 4))) % 4
+            int gray = pair == 0 ? 12 : pair == 1 ? 90 : pair == 2 ? 165 : 245
+            table.cell_set_bgcolor(panel, left + column, top + row, color.rgb(gray, gray, gray))
+    true
+
+bool roiUseShared = input.bool(false, "Use shared minute panel", group="Bot realtime link")
+var table link = roiUseShared ? roiMuxNew() : table.new(position.middle_center, 28, 18, bgcolor=color.black, frame_width=0, border_width=0)
+if barstate.islast and showPanel
+    array<int> packet = array.new_int(52, 0)
+    array.set(packet, 0, 82)
+    array.set(packet, 1, 89)
+    array.set(packet, 2, 83)
+    array.set(packet, 3, 49)
+    bool ready = aligned and barstate.isrealtime and sessionOpen > 0
+    array.set(packet, 4, ready ? 3 : 0)
+    array.set(packet, 5, 60)
+    f_put(packet, 6, int(math.floor(timenow / 1000)), 4)
+    f_put(packet, 10, nz(int(sessionOpen / 1000)), 4)
+    if dated
+        int count = str.length(actualSymbol)
+        array.set(packet, 14, count)
+        for index = 0 to count - 1
+            array.set(packet, 15 + index, f_ascii(str.substring(actualSymbol, index, index + 1)))
+    if ready
+        f_event(packet, 33, mAt, mSide, mStop, sessionOpen, armedAt)
+        f_event(packet, 38, iAt, iSide, iStop, sessionOpen, armedAt)
+        f_event(packet, 43, tAt, tSide, tStop, sessionOpen, armedAt)
+    int checksum1 = 0
+    int checksum2 = 0
+    for word = 0 to 23
+        int index = word * 2
+        checksum1 := (checksum1 + array.get(packet, index) * 256 + array.get(packet, index + 1)) % 65535
+        checksum2 := (checksum2 + checksum1) % 65535
+    f_put(packet, 48, checksum1, 2)
+    f_put(packet, 50, checksum2, 2)
+    // Repaint on every realtime execution because table drawings roll back between ticks.
+    if roiUseShared
+        roiMuxPaint(link, packet, 4)
+    else
+        for row = 0 to 17
+            for column = 0 to 27
+                bool frame = row == 0 or row == 17 or column == 0 or column == 27
+                color cellColor = color.rgb(230, 0, 230)
+                if not frame
+                    int bit = (row - 1) * 26 + column - 1
+                    int value = array.get(packet, int(math.floor(bit / 8)))
+                    bool set = int(math.floor(value / math.pow(2, 7 - bit % 8))) % 2 == 1
+                    cellColor := set ? color.rgb(245, 245, 245) : color.rgb(12, 12, 12)
+                table.cell(link, column, row, "", width=cellWidth, height=cellHeight, bgcolor=cellColor)
+if barstate.islast and not showPanel
+    table.clear(link, 0, 0, roiUseShared ? roiMuxColumns - 1 : 27,
+                roiUseShared ? roiMuxRows - 1 : 17)

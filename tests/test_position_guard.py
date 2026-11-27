@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 
-from position_guard import AccountView, EMPTY, PositionGate, WindowsAccountReader, parse_view, configuration_errors, badge_count, BotInstanceLock, is_position_row, intersect_scan, region_probes, money_value
+from position_guard import AccountView, EMPTY, EntryDispatchBlocked, PositionGate, WindowsAccountReader, parse_view, configuration_errors, badge_count, BotInstanceLock, is_position_row, intersect_scan, region_probes, money_value
 import test_ticket_guard as ticket_tests
 
 CFG = {"position_guard": {"account": "test-account", "broker": "Paper Trading",
@@ -42,9 +42,60 @@ class PositionPolicyTests(unittest.TestCase):
         self.assertEqual(self.gate.flat_reads, 1)
         self.assertTrue(self.gate.observe(self.view()))
 
+    def test_forward_paper_caps_and_rechecks_the_reserved_quantity(self):
+        for contract, cap in (("NQZ2026", 4), ("MNQZ2026", 8)):
+            with self.subTest(contract=contract):
+                binding = dict(CFG["position_guard"], paper_only=True, entry_requires_foreground=True,
+                               expected_quote_preset="ROI MARKET40/30", expected_execution_contract=contract,
+                               chart_description=f"Chart for CME_MINI:{contract}, 1 second")
+                cfg = dict(CFG, position_guard=binding, ib3c_forward_paper="control")
+                gate = PositionGate(cfg, self.monitor, None, clock=lambda: self.now)
+
+                def read(quantity, position="flat", realized_pnl="100"):
+                    return self.view(position, quantity=quantity, account_type="paper", execution_contract=contract,
+                                     quote_preset="ROI MARKET40/30", chart_bounds=(0, 0, 100, 100),
+                                     entry_surface_clear=True, entry_observed_at=self.now + .15,
+                                     realized_pnl=realized_pnl)
+
+                self.assertFalse(gate.observe(read(cap + 1)))
+                self.assertIn(f"between 1 and {cap}", gate.reason)
+                self.assertTrue(gate.observe(read(cap)))
+                self.monitor.fresh.side_effect = lambda: read(cap - 1)
+                self.assertFalse(gate.claim(expected_quantity=cap))
+                self.assertIn("quantity changed before reservation", gate.reason)
+                self.monitor.fresh.side_effect = lambda: read(cap)
+                self.assertTrue(gate.claim(expected_quantity=cap))
+                self.monitor.fresh.side_effect = lambda: read(cap - 1)
+                with self.assertRaisesRegex(EntryDispatchBlocked, "quantity changed before dispatch"):
+                    gate.mark_order_dispatch()
+                self.assertEqual(gate.phase, "flat")
+                self.assertIsNone(gate.dispatched_at)
+                gate.observe(read(cap))
+                self.monitor.fresh.side_effect = lambda: read(cap)
+                self.assertTrue(gate.claim(expected_quantity=cap))
+                gate.mark_order_dispatch()
+                self.assertEqual(gate.claimed_view.quantity, cap)
+                for _ in range(2):
+                    self.assertFalse(gate.observe(read(cap, realized_pnl="98.45")))
+                self.assertEqual(gate.phase, "pending")
+                self.assertIsNone(gate.order_acknowledgment)
+                self.assertFalse(gate.observe(read(cap, "open", realized_pnl="98.45")))
+                self.assertEqual(gate.order_acknowledgment.source, "position_open")
+                self.assertFalse(gate.observe(read(cap, realized_pnl="80.90")))
+                self.assertTrue(gate.observe(read(cap, realized_pnl="80.90")))
+
     def test_open_at_start_is_persisted_and_blocks(self):
         self.assertFalse(self.gate.observe(self.view("open")))
         self.assertEqual(json.loads(self.path.read_text())["phase"], "open")
+
+    def test_welcome_cannot_clear_already_open_or_working_reservation(self):
+        for phase in ("open", "working", "pending"):
+            with self.subTest(phase=phase):
+                self.gate.phase = phase
+                for _ in range(2):
+                    self.assertFalse(self.gate.observe(self.view(paper_empty_welcome=True)))
+                self.assertEqual(self.gate.phase, phase)
+                self.assertEqual(self.gate.flat_reads, 0)
 
     def test_claim_persists_and_blocks_second_claim(self):
         self.arm()
@@ -103,6 +154,16 @@ class PositionPolicyTests(unittest.TestCase):
         self.arm()
         self.monitor.fresh.side_effect = lambda: self.view("open")
         self.assertFalse(self.gate.claim())
+
+    def test_expired_optical_signal_refuses_before_durable_reservation(self):
+        self.arm()
+        self.monitor.fresh.side_effect = lambda: self.view()
+        validate = Mock(return_value=False)
+        self.assertFalse(self.gate.claim(before_reserve=validate))
+        validate.assert_called_once_with()
+        self.assertEqual(self.gate.phase, "flat")
+        self.assertFalse(self.path.exists())
+        self.assertIn("signal", self.gate.reason)
 
     def test_failed_write_cannot_reserve(self):
         self.arm()
@@ -263,13 +324,16 @@ class PositionPolicyTests(unittest.TestCase):
 
     def test_fast_closed_trade_requires_two_changed_pnl_flat_reads(self):
         self.claim_with_pnl()
+        self.gate.mark_order_dispatch()
         changed = self.view(realized_pnl="120")
         self.assertFalse(self.gate.observe(changed))
+        self.assertIsNone(self.gate.order_acknowledgment)
         for _ in range(5):
             self.assertFalse(self.gate.observe(changed))
         self.assertTrue(self.gate.observe(self.view(realized_pnl="120")))
         self.assertEqual(self.gate.phase, "flat")
         self.assertEqual(self.gate.release_evidence, "realized_pnl_changed_and_two_flat_reads")
+        self.assertEqual(self.gate.order_acknowledgment.source, self.gate.release_evidence)
         self.assertEqual(json.loads(self.path.read_text())["phase"], "flat")
         self.monitor.fresh.side_effect = lambda: self.view(realized_pnl="120")
         self.assertTrue(self.gate.claim())
@@ -367,6 +431,33 @@ class PositionPolicyTests(unittest.TestCase):
         self.assertTrue(self.gate.refresh_for_signal(cached))
         self.assertEqual(self.monitor.fresh.call_count, 2)
         self.assertEqual(self.gate.phase, "flat")
+        self.assertFalse(self.path.exists())
+
+    def test_cached_flat_between_fresh_reads_blocks_entry_without_resetting_quorum(self):
+        first = self.view()
+        self.assertFalse(self.gate.observe(first))
+        self.now += .85
+        self.assertFalse(self.gate.observe(first))
+        self.assertEqual(self.gate.flat_reads, 1)
+        self.assertTrue(self.gate.observe(self.view()))
+
+    def test_signal_can_refresh_first_flat_observation_without_reserving(self):
+        first = self.view()
+        self.assertFalse(self.gate.observe(first))
+        self.monitor.fresh.side_effect = self.view
+        self.assertTrue(self.gate.refresh_for_signal(first))
+        self.assertEqual(self.gate.phase, "flat")
+        self.assertFalse(self.path.exists())
+
+    def test_lagging_flat_view_triggers_a_refresh_but_never_authorizes_entry(self):
+        self.arm()
+        last = self.view()
+        self.assertTrue(self.gate.observe(last))
+        self.now += .85
+        self.assertFalse(self.gate.observe(last))
+        self.monitor.fresh.side_effect = [last, self.view()]
+        self.assertTrue(self.gate.refresh_for_signal(last))
+        self.assertEqual(self.monitor.fresh.call_count, 2)
         self.assertFalse(self.path.exists())
 
     def test_claim_retries_transient_visual_failure_before_reserving(self):
@@ -499,6 +590,19 @@ class ViewParsingTests(unittest.TestCase):
     def test_positive_empty_is_flat(self):
         self.assertEqual(self.data().position, "flat")
 
+    def test_native_paper_welcome_confirms_zero_orders_only_for_pinned_page(self):
+        config = {"position_guard": dict(CFG["position_guard"], paper_only=True)}
+        welcome = dict(account="test-account", broker="Paper Trading", page_ok=True, tab_stable=True,
+                       paper_empty_welcome=True, working_orders=None)
+        view = parse_view(welcome, 100, config)
+        self.assertEqual((view.position, view.working_orders, view.paper_empty_welcome), ("flat", 0, True))
+        for override in ({"broker": "Tradovate"}, {"account": "unknown"}, {"page_ok": False},
+                         {"tab_stable": False}, {"working_orders": 1}, {"table_readable": True}):
+            unsafe = parse_view(dict(welcome, **override), 100, config)
+            self.assertNotEqual(unsafe.position, "flat")
+            self.assertFalse(unsafe.paper_empty_welcome)
+        self.assertEqual(parse_view(welcome, 100, CFG).position, "unknown")
+
     def test_hidden_missing_or_other_tab_is_unknown(self):
         for changes in ({"positions_selected": False}, {"table_readable": False}, {"empty_text": ""}):
             self.assertEqual(self.data(**changes).position, "unknown")
@@ -533,6 +637,30 @@ class ClippedTableTests(unittest.TestCase):
                     positions_selected=selected, position_count=None)
         data.update(reader._table_data(table))
         return parse_view(data, 100, CFG)
+
+    def test_native_paper_welcome_checks_three_values_with_grouped_margin_label(self):
+        reader = WindowsAccountReader(CFG)
+        reader._visible = reader._has_layout
+
+        def group(*children):
+            parent = self.node(kind="GroupControl", children=children)
+            for child in children:
+                child.GetParentControl = lambda: parent
+            return parent
+
+        realized = self.node("Realized PnL", "TextControl")
+        unrealized = self.node("Unrealized PnL", "TextControl")
+        margin = self.node("Account margin", "TextControl")
+        margin_value = self.node("0.00", "TextControl")
+        group(unrealized, self.node("0.00", "TextControl"), realized, self.node("0.00", "TextControl"),
+              group(margin), margin_value)
+        title = self.node("Make a trade to get started", "TextControl")
+        group(group(title), group(self.node("Red or blue — choose your pill.", "TextControl")),
+              group(self.node("Sell", "ButtonControl"), self.node("Buy", "ButtonControl")))
+        metrics = {node.Name: [node] for node in (realized, unrealized, margin)}
+        self.assertTrue(reader._empty_paper_welcome(title, metrics))
+        margin_value.Name = "25.00"
+        self.assertFalse(reader._empty_paper_welcome(title, metrics))
 
     def test_clipped_empty_grid_is_read_as_flat(self):
         table = self.node(children=[self.node(EMPTY, "TextControl")])
@@ -636,6 +764,33 @@ class EntryIntegrationTests(unittest.TestCase):
     click = ticket_tests.TicketGuardTests.click
     assert_no_confirmation = ticket_tests.TicketGuardTests.assert_no_confirmation
 
+    def test_selected_tradovate_fill_starts_dynamic_stop_for_exact_contract_and_account(self):
+        from decimal import Decimal
+        from post_entry_verification import PositionEvidence, WorkingOrderEvidence
+
+        baseline = AccountView(999, "Operator selected", "Tradovate", "flat", 1, 0,
+                               foreground=True, page_ok=True, execution_contract="MNQZ2026")
+        position = PositionEvidence("MNQZ6", "buy", 1, Decimal("27000.00"), None, None)
+        exits = (
+            WorkingOrderEvidence("MNQZ6", "sell", 1, "limit", "working", "51", limit_price=Decimal("27010.00")),
+            WorkingOrderEvidence("MNQZ6", "sell", 1, "stop", "working", "52", stop_price=Decimal("26992.50")),
+        )
+        observed = replace(baseline, observed_at=1001, position="open", working_orders=2,
+                           position_evidence=(position,), working_order_evidence=exits)
+        for options, starts_at in (({"dynamic_paper_stop": True}, 1000), ({"lh_dynamic_stop": True}, 1001.1)):
+            with self.subTest(options=options):
+                check = self.bot.PostEntryCheck("buy", {}, baseline, 1000, {"take_profit": 40, "stop_loss": 30},
+                                                selected_tradovate=True, **options)
+                monitor, journal = Mock(), Mock()
+                self.assertFalse(check.poll(replace(observed, execution_contract="NQZ2026"), monitor, journal, 1001.1))
+                self.assertFalse(check.poll(replace(observed, account="Other account"), monitor, journal, 1001.1))
+                journal.record.assert_not_called()
+                self.assertFalse(check.poll(observed, monitor, journal, 1001.1))
+                self.assertEqual(check.paper_stop.execution_contract, "MNQZ2026")
+                self.assertEqual(check.paper_stop.bracket.stop.order_id, "52")
+                self.assertEqual(check.paper_stop.started_at, starts_at)
+                monitor.amend_working_protection.assert_not_called()
+
     def test_guard_required(self):
         self.assertFalse(self.bot.enter(self.cfg, "buy"))
         self.bot.pyautogui.click.assert_not_called()
@@ -653,6 +808,237 @@ class EntryIntegrationTests(unittest.TestCase):
         self.bot.pyautogui.click.side_effect = lambda *args: events.append("click")
         self.assertTrue(self.bot.enter(self.cfg, "buy", guard=self.guard))
         self.assertEqual(events, ["reserve", "click"])
+
+    def test_order_timeout_is_logged_once_and_late_evidence_can_confirm(self):
+        from position_guard import OrderAcknowledgment
+
+        pending = self.bot.PendingOrderCheck("buy", {"signal_id": "sample"}, 10.)
+        self.assertFalse(pending.poll(None, self.journal, 14.9))
+        self.journal.record.assert_not_called()
+        self.assertFalse(pending.poll(None, self.journal, 15.))
+        self.assertFalse(pending.poll(None, self.journal, 16.))
+        self.journal.record.assert_called_once_with("order_unverified", side="buy",
+                                                    reason="acknowledgment_timeout", signal_id="sample")
+        view = AccountView(14.95, broker="Paper Trading", position="open", account_type="paper")
+        self.assertTrue(pending.poll(OrderAcknowledgment("position_open", view), self.journal, 16.2))
+        self.journal.record.assert_called_with("order_acknowledged", side="buy", evidence="position_open",
+                                               observed_at=14.95, account_type="paper", broker="Paper Trading",
+                                               position="open", working_orders=None, after_timeout=True, signal_id="sample")
+
+    def test_post_entry_requires_same_account_fresh_proof_and_journals_it_once(self):
+        from decimal import Decimal
+        from post_entry_verification import PositionEvidence, WorkingOrderEvidence
+
+        at = self.bot.time.monotonic() - 1
+        baseline = AccountView(at - .2, "test-account", "Paper Trading", "flat", 1, 0,
+                               page_ok=True, execution_contract="NQZ2026")
+        position = PositionEvidence("NQZ2026", "buy", 1, Decimal("27706.75"), Decimal("27715.25"), Decimal("27697.75"))
+        exits = (WorkingOrderEvidence("NQZ2026", "sell", 1, "take profit", "working", "101", limit_price=position.take_profit),
+                 WorkingOrderEvidence("NQZ2026", "sell", 1, "stop loss", "working", "102", stop_price=position.stop_loss))
+        opened = replace(baseline, observed_at=at + .2, position="open", working_orders=2,
+                         position_evidence=(position,))
+        proof = replace(opened, observed_at=at + .3, working_order_evidence=exits)
+        monitor = Mock()
+        monitor.verify_working_protection.return_value = proof
+        check = self.bot.PostEntryCheck("buy", {"attempt_id": "one"}, baseline, at)
+        self.assertFalse(check.poll(replace(opened, account="other"), monitor, self.journal, self.bot.time.monotonic()))
+        self.assertFalse(check.poll(replace(opened, observed_at=at), monitor, self.journal, self.bot.time.monotonic()))
+        monitor.verify_working_protection.assert_not_called()
+        self.assertTrue(check.poll(opened, monitor, self.journal, self.bot.time.monotonic()))
+        self.assertTrue(check.finish(self.journal, "stopped_before_verification"))
+        self.journal.record.assert_called_once()
+        record = self.journal.record.call_args
+        self.assertEqual(record.args, ("post_entry_verification",))
+        self.assertEqual(record.kwargs["attempt_id"], "one")
+        self.assertTrue(record.kwargs["protection_verified"])
+        self.assertEqual(record.kwargs["fill_price"], "27706.75")
+        self.assertEqual(record.kwargs["stop_loss_order_id"], "102")
+
+    def test_post_entry_timeout_preserves_priced_fill_without_asserting_protection(self):
+        from decimal import Decimal
+        from post_entry_verification import PositionEvidence
+
+        baseline = AccountView(10.0, "test-account", "Paper Trading", "flat", 1, 0,
+                               page_ok=True, execution_contract="NQZ2026")
+        position = PositionEvidence("NQZ2026", "sell", 1, Decimal("27000.00"))
+        opened = replace(baseline, observed_at=11.1, position="open", working_orders=0,
+                         position_evidence=(position,))
+        monitor = Mock()
+        check = self.bot.PostEntryCheck("sell", {}, baseline, 11.0)
+        self.assertFalse(check.poll(opened, monitor, self.journal, 11.2))
+        self.assertTrue(check.poll(opened, monitor, self.journal, 19.0))
+        monitor.verify_working_protection.assert_not_called()
+        record = self.journal.record.call_args.kwargs
+        self.assertTrue(record["fill_verified"])
+        self.assertFalse(record["protection_verified"])
+        self.assertEqual(record["outcome"], "observation_timeout")
+
+    def test_post_entry_reanchors_once_and_waits_for_exact_working_prices(self):
+        from decimal import Decimal
+        from post_entry_verification import PositionEvidence, WorkingOrderEvidence
+
+        clock = self.bot.time
+        baseline = AccountView(999.0, "test-account", "Paper Trading", "flat", 1, 0,
+                               page_ok=True, execution_contract="NQZ2026")
+        initial = PositionEvidence("NQZ2026", "buy", 1, Decimal("27706.75"), Decimal("27715.25"), Decimal("27697.75"))
+        corrected = replace(initial, take_profit=Decimal("27716.75"), stop_loss=Decimal("27699.25"))
+
+        def view(position, when, active=False):
+            orders = (WorkingOrderEvidence("NQZ2026", "sell", 1, "take profit", "working", "101", limit_price=position.take_profit),
+                      WorkingOrderEvidence("NQZ2026", "sell", 1, "stop loss", "working", "102", stop_price=position.stop_loss))
+            return replace(baseline, observed_at=when, position="open", working_orders=2,
+                           position_evidence=(position,), working_order_evidence=orders if active else None)
+
+        monitor = Mock()
+        monitor.verify_working_protection.side_effect = [view(initial, 1000.3, True), view(corrected, 1001.3, True)]
+        monitor.amend_working_protection.return_value = "SUBMITTED"
+        check = self.bot.PostEntryCheck("buy", {"attempt_id": "one"}, baseline, 1000.0,
+                                       {"take_profit": 40, "stop_loss": 30})
+        clock.now = 1000.5
+        self.assertFalse(check.poll(view(initial, 1000.2), monitor, self.journal, clock.monotonic()))
+        monitor.amend_working_protection.assert_called_once()
+        plan = monitor.amend_working_protection.call_args.args[1]
+        self.assertEqual((plan.take_profit, plan.stop_loss), (corrected.take_profit, corrected.stop_loss))
+        clock.now = 1001.5
+        self.assertTrue(check.poll(view(corrected, 1001.2), monitor, self.journal, clock.monotonic()))
+        monitor.amend_working_protection.assert_called_once()
+        records = self.journal.record.call_args_list
+        self.assertEqual([record.args[0] for record in records], ["post_entry_bracket_before_reanchor",
+                         "post_entry_bracket_reanchor", "post_entry_verification"])
+        self.assertEqual((records[0].kwargs["actual_tp_ticks"], records[0].kwargs["actual_sl_ticks"]), (34, 36))
+        self.assertEqual((records[-1].kwargs["actual_tp_ticks"], records[-1].kwargs["actual_sl_ticks"]), (40, 30))
+        self.assertTrue(records[-1].kwargs["protection_verified"])
+
+    def test_tradovate_exact_working_pair_is_written_to_local_journal(self):
+        from decimal import Decimal
+        from bot_journal import RunJournal
+        from post_entry_verification import PositionEvidence, WorkingOrderEvidence
+
+        baseline = AccountView(999.0, "fixture simulator", "Tradovate", "flat", 1, 0,
+                               page_ok=True, execution_contract="NQZ2026", account_type="tradovate_demo",
+                               broker_environment="DEMO", broker_account_origin="INDEPENDENT_DEMO")
+        position = PositionEvidence("NQZ6", "sell", 1, Decimal("27692.00"))
+        working = (WorkingOrderEvidence("NQZ6", "buy", 1, "limit", "working", "901", limit_price=Decimal("27682.00")),
+                   WorkingOrderEvidence("NQZ6", "buy", 1, "stop", "working", "902", stop_price=Decimal("27699.50")))
+        opened = replace(baseline, observed_at=1000.2, position="open", position_evidence=(position,))
+        monitor = Mock()
+        monitor.verify_working_protection.return_value = replace(opened, observed_at=1000.3,
+                            working_order_evidence=working, working_orders=2)
+        clock = self.bot.time
+        clock.now = 1000.5
+        check = self.bot.PostEntryCheck("sell", {"attempt_id": "offline-fixture"}, baseline, 1000.0,
+                                        {"take_profit": 40, "stop_loss": 30})
+
+        with tempfile.TemporaryDirectory() as folder:
+            with RunJournal("offline-tradovate-bracket", True, {}, folder=folder) as journal:
+                self.assertFalse(check.poll(replace(opened, broker_environment=None), monitor, journal, clock.monotonic()))
+                monitor.verify_working_protection.assert_not_called()
+                self.assertTrue(check.poll(opened, monitor, journal, clock.monotonic()))
+                path = journal.path
+            records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        record, = (event for event in records if event["event"] == "post_entry_verification")
+        self.assertEqual(record["attempt_id"], "offline-fixture")
+        self.assertEqual((record["actual_tp_ticks"], record["actual_sl_ticks"]), (40, 30))
+        self.assertTrue(record["protection_verified"])
+        self.assertTrue(record["distances_match"])
+        self.assertEqual((record["take_profit_order_id"], record["stop_loss_order_id"]), ("901", "902"))
+        monitor.amend_working_protection.assert_not_called()
+
+    def test_ib3c_retains_initial_adverse_quote_while_reanchoring_original_exits(self):
+        from decimal import Decimal
+        from post_entry_verification import PaperStopAdjustment, PositionEvidence, WorkingOrderEvidence
+        from unittest.mock import patch
+
+        clock = self.bot.time
+        baseline = AccountView(999.0, "test-account", "Paper Trading", "flat", 1, 0, foreground=True,
+                               page_ok=True, execution_contract="NQZ2026", account_type="paper")
+        initial = PositionEvidence("NQZ2026", "buy", 1, Decimal("27000.00"), Decimal("27008.50"), Decimal("26991.00"))
+        corrected = replace(initial, take_profit=Decimal("27010.00"), stop_loss=Decimal("26992.50"))
+        tightened = replace(corrected, stop_loss=Decimal("26996.00"))
+
+        def view(position, when, mark, *, orders=False):
+            active = (WorkingOrderEvidence("NQZ2026", "sell", 1, "take profit", "working", "101", limit_price=position.take_profit),
+                      WorkingOrderEvidence("NQZ2026", "sell", 1, "stop loss", "working", "102", stop_price=position.stop_loss))
+            return replace(baseline, observed_at=when, position="open", working_orders=2, position_evidence=(position,),
+                           paper_quote=(Decimal(mark), Decimal(mark) + Decimal("0.25")), paper_quote_at=when,
+                           working_order_evidence=active if orders else None)
+
+        monitor = Mock()
+        monitor.verify_working_protection.side_effect = [view(initial, 1002.2, "26998", orders=True),
+                                                          view(initial, 1003.2, "26999", orders=True),
+                                                          view(corrected, 1006.2, "26999", orders=True)]
+        monitor.amend_working_protection.side_effect = ["POSITION_EDITOR_CONFIRM_UNAVAILABLE", "SUBMITTED", "SUBMITTED"]
+        check = self.bot.PostEntryCheck("buy", {}, baseline, 1000.0, {"take_profit": 40, "stop_loss": 30},
+                                        dynamic_paper_stop=True)
+        # The test loader gives the runner its own import scope.
+        with patch.dict(self.bot.Ib3cPaperStop.poll.__globals__, {"time": clock}):
+            clock.now = 1002.5
+            self.assertFalse(check.poll(view(initial, 1002.1, "26998"), monitor, self.journal, clock.monotonic()))
+            clock.now = 1003.5
+            self.assertFalse(check.poll(view(initial, 1003.1, "26999"), monitor, self.journal, clock.monotonic()))
+            clock.now = 1006.5
+            self.assertFalse(check.poll(view(corrected, 1006.1, "26999"), monitor, self.journal, clock.monotonic()))
+            request = monitor.amend_working_protection.call_args.args[1]
+            self.assertEqual(request, PaperStopAdjustment(tightened.take_profit, tightened.stop_loss))
+            self.assertFalse(check.poll(view(tightened, 1012.0, "26998", orders=True), monitor, self.journal, 1012.1))
+        self.assertEqual(monitor.amend_working_protection.call_count, 3)
+        verification, = (call for call in self.journal.record.call_args_list if call.args == ("post_entry_verification",))
+        self.assertTrue(verification.kwargs["initial_bracket_verified"])
+        self.assertEqual((verification.kwargs["actual_tp_ticks"], verification.kwargs["actual_sl_ticks"]), (40, 30))
+        self.assertEqual(self.journal.record.call_args.args, ("ib3c_dynamic_stop_verified",))
+        self.assertEqual(self.journal.record.call_args.kwargs["step"], "cut_loss")
+
+    def test_ib3c_reanchors_initial_bracket_and_journals_both_working_orders(self):
+        from decimal import Decimal
+        from bot_journal import RunJournal
+        from post_entry_verification import FillRelativeBracket, PositionEvidence, WorkingOrderEvidence
+
+        clock = self.bot.time
+        for side in ("buy", "sell"):
+            with self.subTest(side=side), tempfile.TemporaryDirectory() as folder:
+                sign = 1 if side == "buy" else -1
+                fill = Decimal("25236.00")
+                baseline = AccountView(999, "test-account", "Paper Trading", "flat", 1, 0,
+                                       foreground=True, page_ok=True, execution_contract="NQZ2026", account_type="paper")
+                initial = PositionEvidence("NQZ2026", side, 1, fill, fill + sign * Decimal("14.75"),
+                                           fill - sign * Decimal("2.75"))
+                wanted = replace(initial, take_profit=fill + sign * 10, stop_loss=fill - sign * Decimal("7.50"))
+
+                def view(position, at, has_orders=False):
+                    orders = (WorkingOrderEvidence("NQZ2026", "sell" if sign == 1 else "buy", 1, "take profit",
+                                                   "working", "501", limit_price=position.take_profit),
+                              WorkingOrderEvidence("NQZ2026", "sell" if sign == 1 else "buy", 1, "stop loss",
+                                                   "working", "502", stop_price=position.stop_loss))
+                    return replace(baseline, observed_at=at, position="open", working_orders=2 if has_orders else 0,
+                                   position_evidence=(position,), working_order_evidence=orders if has_orders else None)
+
+                monitor = Mock()
+                monitor.verify_working_protection.side_effect = [view(initial, 1002.3, True),
+                                                                  view(wanted, 1003.3, True)]
+                monitor.amend_working_protection.return_value = "SUBMITTED"
+                check = self.bot.PostEntryCheck(side, {"attempt_id": "offline-fixture"}, baseline, 1000,
+                                                {"take_profit": 40, "stop_loss": 30}, dynamic_paper_stop=True)
+                with RunJournal("offline-ib3c-paper-bracket", True, {}, folder=folder) as journal:
+                    clock.now = 1002.5
+                    self.assertFalse(check.poll(view(initial, 1002.1), monitor, journal, clock.monotonic()))
+                    clock.now = 1003.5
+                    self.assertFalse(check.poll(view(wanted, 1003.1), monitor, journal, clock.monotonic()))
+                    path = journal.path
+                monitor.amend_working_protection.assert_called_once()
+                plan = monitor.amend_working_protection.call_args.args[1]
+                self.assertEqual(plan, FillRelativeBracket(wanted.take_profit, wanted.stop_loss))
+                recorded = {record["event"]: record for record in map(json.loads, path.read_text(encoding="utf-8").splitlines())}
+                before = recorded["post_entry_bracket_before_reanchor"]
+                self.assertEqual((before["actual_tp_ticks"], before["actual_sl_ticks"]), (59, 11))
+                proof = recorded["post_entry_verification"]
+                self.assertEqual(proof["attempt_id"], "offline-fixture")
+                self.assertEqual((proof["actual_tp_ticks"], proof["actual_sl_ticks"]), (40, 30))
+                self.assertEqual((Decimal(proof["fill_price"]), Decimal(proof["take_profit"]), Decimal(proof["stop_loss"])),
+                                 (fill, wanted.take_profit, wanted.stop_loss))
+                self.assertTrue(proof["initial_bracket_verified"])
+                self.assertTrue(proof["protection_verified"])
+                self.assertEqual((proof["take_profit_status"], proof["stop_loss_status"]), ("working", "working"))
+                self.assertEqual((proof["take_profit_order_id"], proof["stop_loss_order_id"]), ("501", "502"))
 
     def test_ticket_rechecks_position(self):
         self.guard.still_flat.return_value = False

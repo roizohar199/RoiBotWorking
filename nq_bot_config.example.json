@@ -1,4 +1,5 @@
 {
+  "fill_bracket_ticks": null,
   "region": {
     "left": 0,
     "top": 0,
@@ -39,16 +40,8 @@
   "cooldown_sec": 5,
   "poll_ms": 5,
   "position_guard": {
-    "accounts": [
-      {
-        "account": "YOUR_PAPER_ACCOUNT",
-        "broker": "Paper Trading"
-      },
-      {
-        "account": "YOUR_TRADOVATE_ACCOUNT",
-        "broker": "Tradovate"
-      }
-    ],
+    "account_detection": "active",
+    "expected_execution_contract": "NQZ2026",
     "window_title": "YOUR_LAYOUT_TITLE",
     "page_url": "https://www.tradingview.com/chart/YOUR_LAYOUT_ID/",
     "chart_name": "Chart #4",

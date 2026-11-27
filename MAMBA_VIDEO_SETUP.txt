@@ -1,7 +1,7 @@
 Mamba 5M / 1M - הוראות ושקיפות מימוש
 ===================================
 
-קובץ: אינדיקטוריםTRADING VIEW/mamba_5m_1m_signals.pine
+קובץ: אינדיקטוריםTRADING VIEW/אסטרטגיות/mamba_5m_1m_signals.pine
 מקור: https://www.youtube.com/watch?v=h-Z7CEqBO3s
 שם הסרטון: The Only 1-Minute Scalping Strategy, MambaFx.
 נקרא תמלול הכתוביות המקורי באנגלית, כולל זמני הדוגמאות.

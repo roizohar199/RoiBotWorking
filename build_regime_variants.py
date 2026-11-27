@@ -2,7 +2,7 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-DESTINATION = ROOT / "אינדיקטוריםTRADING VIEW"
+DESTINATION = ROOT / "אינדיקטוריםTRADING VIEW" / "אסטרטגיות"
 VARIANTS = (
     ("instant_breakout_rsi_vwap_5sec_regime.pine", "NQ Breakout - 5sec - Regime", "false", "5sec-regime"),
     ("instant_breakout_rsi_vwap_5sec_reversed_regime.pine", "NQ Reversed - 5sec - Regime", "true", "5sec-reversed-regime"),

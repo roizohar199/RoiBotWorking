@@ -1,0 +1,374 @@
+//@version=6
+indicator("ROI Unified Entries · Algo Jan, Flux, Bruni", shorttitle="ROI Unified Entries", overlay=false)
+
+const string ny = "America/New_York"
+const string rules = "Entry rules"
+const string hours = "Entry hours · New York"
+bool useAlgo = input.bool(true, "Algo Jan · original", group=rules)
+bool useRetest = input.bool(true, "Algo Jan · EMA 9 retest", group=rules)
+bool useFlux = input.bool(true, "Flux · VWAP direction", group=rules)
+bool useBruni = input.bool(true, "Bruni · long VWAP breakout / reclaim", group=rules)
+string algoHours = input.session("0930-1600", "Algo Jan (both rules)", group=hours)
+string fluxHours = input.session("0930-1600", "Flux", group=hours)
+string bruniHours = input.session("0930-1400", "Bruni", group=hours)
+
+// Compare the confirmed candle's closing time with the operator's entry window.
+insideHours(string window) =>
+    int start = int(str.tonumber(str.substring(window, 0, 2))) * 60 + int(str.tonumber(str.substring(window, 2, 4)))
+    int finish = int(str.tonumber(str.substring(window, 5, 7))) * 60 + int(str.tonumber(str.substring(window, 7, 9)))
+    int clock = hour(time_close, ny) * 60 + minute(time_close, ny)
+    start == finish or (start < finish ? start <= clock and clock < finish : start <= clock or clock < finish)
+
+// Wilder smoothing with a fresh SMA seed at an unscheduled data gap.
+segmentRma(float value, int length, bool reset) =>
+    var float average = na
+    var float seed = 0.0
+    var int count = 0
+    if reset
+        average := na
+        seed := 0.0
+        count := 0
+    if not na(value)
+        if count < length
+            seed += value
+            count += 1
+            if count == length
+                average := seed / length
+        else
+            average := (average * (length - 1) + value) / length
+    average
+
+fiveMinuteRules() =>
+    int localMinute = hour(time, ny) * 60 + minute(time, ny)
+    int closeMinute = hour(time_close, ny) * 60 + minute(time_close, ny)
+    int weekDay = dayofweek(time, ny)
+    bool cash = weekDay >= dayofweek.monday and weekDay <= dayofweek.friday and localMinute >= 570 and localMinute < 960
+    bool cashOpen = cash and localMinute == 570
+    bool continuous = bar_index > 0 and time - time[1] == 300000
+
+    // Both cash-session rules use HLC3 VWAP from 09:30. EMA 9 carries across cash sessions.
+    var float cashVolume = 0.0
+    var float cashTurnover = 0.0
+    var bool cashCovered = false
+    var int cashIndex = 0
+    var int cashStart = na
+    var float cashEma = na
+    var float emaSeed = 0.0
+    var int emaCount = 0
+    var float emaAtCashOpen = na
+    var float seedAtCashOpen = 0.0
+    var int countAtCashOpen = 0
+    var float previousSpread = na
+    var bool algoArmed = false
+    var int algoEpisode = na
+    var bool retestPending = false
+    var float bruniPeak = na
+    var float resistance = na
+    var float latestPivotLow = na
+    var float priorPivotLow = na
+    var array<float> usedLevels = array.new_float()
+    var array<float> reclaimLevels = array.new_float()
+    var array<float> reclaimFloor = array.new_float()
+    var array<int> reclaimBar = array.new_int()
+    float previousTypicalBody = ta.median(math.abs(close - open), 5)[1]
+    bool algoSignal = false
+    bool retestSignal = false
+    bool bruniSignal = false
+    if cash
+        if cashOpen
+            cashCovered := true
+            cashVolume := 0
+            cashTurnover := 0
+            cashIndex := 0
+            cashStart := time
+            emaAtCashOpen := cashEma
+            seedAtCashOpen := emaSeed
+            countAtCashOpen := emaCount
+            previousSpread := na
+            algoArmed := false
+            algoEpisode := na
+            retestPending := false
+            bruniPeak := na
+            resistance := na
+            latestPivotLow := na
+            priorPivotLow := na
+            array.clear(usedLevels)
+            array.clear(reclaimLevels)
+            array.clear(reclaimFloor)
+            array.clear(reclaimBar)
+        else if cashCovered and (not continuous or not cash[1])
+            // An incomplete cash session must not seed the next day's EMA.
+            if time - cashStart < 23400000
+                cashEma := emaAtCashOpen
+                emaSeed := seedAtCashOpen
+                emaCount := countAtCashOpen
+            cashCovered := false
+
+        if cashCovered
+            cashVolume += nz(volume)
+            cashTurnover += (high + low + close) * nz(volume)
+            bool aboveCashVwap = cashVolume > 0 and 3 * close * cashVolume > cashTurnover
+            if emaCount < 9
+                emaSeed += close
+                emaCount += 1
+                if emaCount == 9
+                    cashEma := emaSeed / 9.0
+            else
+                cashEma += 0.2 * (close - cashEma)
+
+            if not na(cashEma) and cashVolume > 0
+                float spread = cashEma - cashTurnover / (3 * cashVolume)
+                bool crossed = previousSpread <= 0 and spread > 0
+                previousSpread := spread
+                if not na(algoEpisode)
+                    if close < cashEma
+                        algoEpisode := na
+                        retestPending := false
+                    else if retestPending
+                        if bar_index - algoEpisode > 3 or close <= cashEma or spread <= 0
+                            retestPending := false
+                        else if low <= cashEma
+                            retestSignal := true
+                            retestPending := false
+                else
+                    if spread <= 0
+                        algoArmed := false
+                    else if crossed
+                        algoArmed := true
+                    if algoArmed and close > cashEma
+                        algoSignal := true
+                        algoArmed := false
+                        algoEpisode := bar_index
+                        retestPending := true
+
+            // Evaluate only levels known before the current candle. Each reclaim
+            // keeps its own three-bar lifetime and invalidation prices.
+            int pending = 0
+            while pending < array.size(reclaimBar)
+                float level = array.get(reclaimLevels, pending)
+                bool invalid = bar_index - array.get(reclaimBar, pending) > 3 or
+                     close <= level or low <= array.get(reclaimFloor, pending)
+                if invalid or aboveCashVwap
+                    if not invalid
+                        bruniSignal := true
+                    array.remove(reclaimBar, pending)
+                    array.remove(reclaimLevels, pending)
+                    array.remove(reclaimFloor, pending)
+                else
+                    pending += 1
+
+            if not na(resistance) and close[1] <= resistance and close > resistance
+                float crossedLevel = resistance
+                array.push(usedLevels, crossedLevel)
+                resistance := na
+                float body = close - open
+                if cashIndex >= 5 and latestPivotLow > priorPivotLow and body > 0 and 4 * body > 3 * previousTypicalBody
+                    if aboveCashVwap
+                        bruniSignal := true
+                    else
+                        array.push(reclaimBar, bar_index)
+                        array.push(reclaimLevels, crossedLevel)
+                        array.push(reclaimFloor, math.min(low, low[1], low[2]) - syminfo.mintick)
+
+            if na(bruniPeak) or high > bruniPeak
+                bruniPeak := high
+                resistance := na
+            if cashIndex >= 4
+                if high[2] > math.max(high, high[1], high[3], high[4])
+                    resistance := high[2] < bruniPeak and not array.includes(usedLevels, high[2]) ? high[2] : na
+                if low[2] < math.min(low, low[1], low[3], low[4])
+                    priorPivotLow := latestPivotLow
+                    latestPivotLow := low[2]
+            cashIndex += 1
+
+    // Flux uses the trading day anchored at the prior 18:00 New York open.
+    bool ethAnchor = localMinute == 1080
+    int tradeDate = timestamp(ny, year(time, ny), month(time, ny), dayofmonth(time, ny) + (localMinute >= 1080 ? 1 : 0), 0, 0)
+    bool newTradeDate = bar_index == 0 or tradeDate != tradeDate[1]
+    int dateGap = bar_index > 0 ? int(math.round((tradeDate - tradeDate[1]) / 86400000.0)) : 0
+    bool scheduledBreak = newTradeDate and ethAnchor and
+         (dateGap == 1 or (dateGap == 3 and dayofweek(tradeDate[1], ny) == dayofweek.friday))
+    bool segmentReset = bar_index == 0 or (not continuous and not scheduledBreak)
+    float previousPrice = segmentReset ? close : close[1]
+    float atr = segmentRma(math.max(high, previousPrice) - math.min(low, previousPrice), 10, segmentReset)
+    float lower = segmentRma(close - 1.618 * atr, 3, segmentReset)
+    float upper = segmentRma(close + 1.618 * atr, 3, segmentReset)
+    var bool ethCovered = false
+    var float ethVolume = 0.0
+    var float ethTurnover = 0.0
+    var int longTouch = na
+    var int shortTouch = na
+    bool fluxBuy = false
+    bool fluxSell = false
+    if newTradeDate
+        ethCovered := ethAnchor
+        ethVolume := 0
+        ethTurnover := 0
+    else if segmentReset
+        ethCovered := false
+    ethVolume += nz(volume)
+    ethTurnover += (high + low + close) * nz(volume)
+
+    if not cash or cashOpen or not ethCovered or na(lower)
+        longTouch := na
+        shortTouch := na
+    if cash and ethCovered and not na(lower)
+        bool inside = lower <= close and close <= upper
+        if inside and low <= lower
+            longTouch := bar_index
+        if inside and high >= upper
+            shortTouch := bar_index
+        if bar_index - longTouch > 2
+            longTouch := na
+        if bar_index - shortTouch > 2
+            shortTouch := na
+        if not cashOpen and inside and ethVolume > 0
+            if not na(longTouch) and close > close[1] and 3 * close * ethVolume > ethTurnover
+                fluxBuy := true
+                longTouch := na
+            if not na(shortTouch) and close < close[1] and 3 * close * ethVolume < ethTurnover
+                fluxSell := true
+                shortTouch := na
+
+    bool entryBar = cash and closeMinute < 960
+    bool algoBuy = entryBar and useAlgo and algoSignal and insideHours(algoHours)
+    bool retestBuy = entryBar and useRetest and retestSignal and insideHours(algoHours)
+    bool bruniBuy = entryBar and useBruni and bruniSignal and insideHours(bruniHours)
+    bool fluxUp = entryBar and useFlux and fluxBuy and insideHours(fluxHours)
+    bool fluxDown = entryBar and useFlux and fluxSell and insideHours(fluxHours)
+
+    [algoBuy, retestBuy, bruniBuy, fluxUp, fluxDown]
+
+confirmedFiveMinuteRules() =>
+    [algo, retest, bruni, up, down] = fiveMinuteRules()
+    [algo[1], retest[1], bruni[1], up[1], down[1]]
+
+bool minuteHost = timeframe.isminutes and timeframe.multiplier == 1
+bool fiveMinuteHost = timeframe.isminutes and timeframe.multiplier == 5
+bool supported = chart.is_standard and (minuteHost or fiveMinuteHost) and
+     syminfo.prefix == "CME_MINI" and str.match(syminfo.ticker, "^(MNQ|NQ)[HMUZ]20[0-9]{2}$") == syminfo.ticker
+[algo, retest, bruni, fluxLong, fluxShort] = if minuteHost
+    request.security(syminfo.tickerid, "5", confirmedFiveMinuteRules(), lookahead=barmerge.lookahead_on)
+else
+    fiveMinuteRules()
+int signalClose = minuteHost ? request.security(syminfo.tickerid, "5", time_close[1], lookahead=barmerge.lookahead_on) : time_close
+
+// The first one-minute candle opens at the proven five-minute close.
+// Timestamp equality prevents forward-filled signals and late delivery after a gap.
+bool publish = supported and not na(signalClose) and (minuteHost ? time == signalClose : barstate.isconfirmed)
+bool algoBuy = publish and algo
+bool retestBuy = publish and retest
+bool bruniBuy = publish and bruni
+bool fluxUp = publish and fluxLong
+bool fluxDown = publish and fluxShort
+bool buy = algoBuy or retestBuy or bruniBuy or fluxUp
+bool sell = fluxDown
+bool entryBuy = buy and not sell
+bool entrySell = sell and not buy
+plotshape(entryBuy, "Entry long", shape.triangleup, location.belowbar, color.rgb(38, 198, 218), size=size.tiny, force_overlay=true)
+plotshape(entrySell, "Entry short", shape.triangledown, location.abovebar, color.rgb(255, 167, 38), size=size.tiny, force_overlay=true)
+plotshape(buy and sell, "Conflicting entries skipped", shape.xcross, location.abovebar, color.orange, size=size.tiny, force_overlay=true)
+plot(algoBuy ? 1 : 0, "Algo original", display=display.data_window)
+plot(retestBuy ? 1 : 0, "Algo EMA retest", display=display.data_window)
+plot(fluxUp ? 1 : fluxDown ? -1 : 0, "Flux VWAP", display=display.data_window)
+plot(bruniBuy ? 1 : 0, "Bruni VWAP", display=display.data_window)
+plot(entryBuy ? 1 : entrySell ? -1 : 0, "Bot entry", display=display.data_window)
+
+// BEGIN ROI LIVE PANEL V1 -- optical transport only; no strategy rule changes.
+// 52 bytes, big endian, MSB-first: RBT1/profile/flags/interval/symbol/
+// heartbeat/signal close/emitted/direction/realtime epoch/Fletcher32/reserved.
+// A fixed table remains visible when chart bars are panned or zoomed.
+// Never derive this packet from chart.left/right_visible_bar_time.
+bool roiShow = input.bool(true, "Show bot realtime signal panel", group="Bot realtime link")
+float roiCellWidth = input.float(0.6, "Link cell width (% pane)", minval=0.4, maxval=2, step=0.1, group="Bot realtime link")
+float roiCellHeight = input.float(0.9, "Link cell height (% pane)", minval=0.7, maxval=3, step=0.1, group="Bot realtime link")
+const string roiAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_!:.-/"
+varip int roiEpoch = 0
+varip int roiClose = 0
+varip int roiEmitted = 0
+varip int roiDirection = 0
+
+roiPut(array<int> data, int offset, int number, int count) =>
+    int remaining = number
+    for step = 0 to count - 1
+        array.set(data, offset + count - 1 - step, remaining % 256)
+        remaining := int(math.floor(remaining / 256))
+
+if barstate.isrealtime
+    if roiEpoch == 0
+        roiEpoch := int(math.floor(timenow / 1000))
+    int closedSecond = int(math.floor(signalClose / 1000))
+    if (entryBuy or entrySell) and roiClose != closedSecond
+        roiClose := closedSecond
+        roiEmitted := int(math.floor(timenow / 1000))
+        roiDirection := entryBuy ? 1 : 2
+
+var table roiLink = table.new(position.middle_left, 28, 18, bgcolor=color.black,
+     frame_width=0, border_width=0, force_overlay=false)
+// Repaint on every realtime execution: Pine rolls table drawings back between
+// ticks. A varip redraw throttle would survive rollback while the table would not.
+if barstate.islast and roiShow
+    array<int> roiBytes = array.new_int(52, 0)
+    array.set(roiBytes, 0, 82)
+    array.set(roiBytes, 1, 66)
+    array.set(roiBytes, 2, 84)
+    array.set(roiBytes, 3, 49)
+    array.set(roiBytes, 4, 10)
+    // tickerid can be an extended JSON identifier (session/adjustment data).
+    // Transport the canonical exchange:symbol while retaining chart.is_standard.
+    string roiTicker = ticker.standard(syminfo.tickerid)
+    bool roiSymbolOK = str.length(roiTicker) >= 1 and str.length(roiTicker) <= 20
+    array.set(roiBytes, 8, str.length(roiTicker))
+    for index = 0 to math.min(19, str.length(roiTicker) - 1)
+        int letter = str.pos(roiAlphabet, str.substring(roiTicker, index, index + 1))
+        if na(letter)
+            roiSymbolOK := false
+        else
+            array.set(roiBytes, 9 + index, letter + 1)
+    array.set(roiBytes, 5, barstate.isrealtime and supported and roiSymbolOK ? 3 : 0)
+    // The interval identifies the source candle, even on the one-minute host.
+    roiPut(roiBytes, 6, 300, 2)
+    roiPut(roiBytes, 29, int(math.floor(timenow / 1000)), 4)
+    roiPut(roiBytes, 33, roiClose, 4)
+    roiPut(roiBytes, 37, roiEmitted, 4)
+    array.set(roiBytes, 41, roiDirection)
+    roiPut(roiBytes, 42, roiEpoch, 4)
+    int roiSum1 = 0
+    int roiSum2 = 0
+    for word = 0 to 22
+        roiSum1 := (roiSum1 + array.get(roiBytes, word * 2) * 256 + array.get(roiBytes, word * 2 + 1)) % 65535
+        roiSum2 := (roiSum2 + roiSum1) % 65535
+    roiPut(roiBytes, 46, roiSum1, 2)
+    roiPut(roiBytes, 48, roiSum2, 2)
+    for row = 0 to 17
+        for column = 0 to 27
+            bool frameCell = row == 0 or row == 17 or column == 0 or column == 27
+            color roiColor = color.rgb(230, 0, 230)
+            if not frameCell
+                int bitIndex = (row - 1) * 26 + column - 1
+                int byteValue = array.get(roiBytes, int(math.floor(bitIndex / 8)))
+                int bitValue = int(math.floor(byteValue / math.pow(2, 7 - bitIndex % 8))) % 2
+                roiColor := bitValue == 1 ? color.rgb(245, 245, 245) : color.rgb(12, 12, 12)
+            table.cell(roiLink, column, row, "", width=roiCellWidth, height=roiCellHeight, bgcolor=roiColor)
+if barstate.islast and not roiShow
+    table.clear(roiLink, 0, 0, 27, 17)
+// END ROI LIVE PANEL V1
+
+// Historical signals are independent of the bot's order and fill history.
+var int lastEntryTime = na
+var bool lastEntryWasLong = false
+var string lastEntryRules = ""
+if entryBuy or entrySell
+    lastEntryTime := signalClose
+    lastEntryWasLong := entryBuy
+    lastEntryRules := str.trim((algoBuy ? "Algo Jan  " : "") + (retestBuy ? "EMA 9 retest  " : "") +
+         (fluxUp or fluxDown ? "Flux  " : "") + (bruniBuy ? "Bruni" : ""))
+
+var table history = table.new(position.bottom_right, 1, 3, bgcolor=color.rgb(24, 28, 40))
+if barstate.islast
+    string status = not supported ? "Use dated NQ/MNQ on 1m or 5m" : "No signal in loaded history"
+    if not na(lastEntryTime)
+        status := (lastEntryWasLong ? "LONG  " : "SHORT  ") + str.format_time(lastEntryTime, "dd/MM/yyyy HH:mm", "Asia/Jerusalem")
+    table.cell(history, 0, 0, "Last signal · Israel time", text_color=color.silver, text_size=size.small)
+    table.cell(history, 0, 1, status, text_color=color.white, text_size=size.small)
+    table.cell(history, 0, 2, lastEntryRules, text_color=color.silver, text_size=size.small)

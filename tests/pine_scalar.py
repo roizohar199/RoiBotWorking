@@ -7,6 +7,10 @@ import math
 import re
 
 
+class _LoopBreak(Exception):
+    pass
+
+
 class ScalarPine:
     def __init__(self, source):
         self.source = source
@@ -63,7 +67,17 @@ class ScalarPine:
                 statement = lines[index][1]
                 if statement.startswith('else'):
                     break
-                if statement.startswith('if '):
+                if statement.startswith('for '):
+                    loop = re.fullmatch(r'for (\w+) = (.+) to (.+)', statement)
+                    if not loop:
+                        raise ValueError(statement)
+                    index += 1
+                    child, index = suite(index, lines[index][0])
+                    nodes.append(('for', *loop.groups(), child))
+                elif statement == 'break':
+                    nodes.append(('break',))
+                    index += 1
+                elif statement.startswith('if '):
                     branches = []
                     condition = statement[3:]
                     while True:
@@ -81,9 +95,14 @@ class ScalarPine:
                             raise ValueError(statement)
                     nodes.append(('if', branches))
                 else:
-                    assignment = re.fullmatch(r'(?:(?:varip|var) )?(?:(?:float|int|bool|string) )?(\w+)\s*(?::=|=)\s*(.+)', statement)
+                    assignment = re.fullmatch(r'(?:(varip|var) )?(?:(?:float|int|bool|string|Setup|box) )?(\w+(?:\.\w+)*)\s*(?::=|=)\s*(.+)', statement)
+                    augmented = re.fullmatch(r'(\w+(?:\.\w+)*)\s*([+\-])=\s*(.+)', statement)
                     if assignment:
-                        nodes.append(('assign', *assignment.groups()))
+                        persistent, name, value = assignment.groups()
+                        nodes.append(('init' if persistent else 'assign', name, value))
+                    elif augmented:
+                        name, operator, value = augmented.groups()
+                        nodes.append(('assign', name, f'{name} {operator} ({value})'))
                     else:
                         nodes.append(('expression', statement))
                     index += 1
@@ -102,8 +121,30 @@ class ScalarPine:
                     if self.evaluate(condition, values):
                         result = self.execute(branch, values)
                         break
-            elif node[0] == 'assign':
-                values[node[1]] = self.evaluate(node[2], values)
+            elif node[0] == 'for':
+                _, name, first, last, child = node
+                first, last = int(self.evaluate(first, values)), int(self.evaluate(last, values))
+                step = 1 if last >= first else -1
+                for value in range(first, last + step, step):
+                    values[name] = value
+                    try:
+                        self.execute(child, values)
+                    except _LoopBreak:
+                        break
+            elif node[0] == 'break':
+                raise _LoopBreak()
+            elif node[0] in ('assign', 'init'):
+                if node[0] == 'init' and node[1] in values:
+                    continue
+                value = self.evaluate(node[2], values)
+                parts = node[1].split('.')
+                if len(parts) == 1:
+                    values[node[1]] = value
+                else:
+                    owner = values[parts[0]]
+                    for part in parts[1:-1]:
+                        owner = getattr(owner, part)
+                    setattr(owner, parts[-1], value)
             else:
                 result = self.evaluate(node[1], values)
         return result

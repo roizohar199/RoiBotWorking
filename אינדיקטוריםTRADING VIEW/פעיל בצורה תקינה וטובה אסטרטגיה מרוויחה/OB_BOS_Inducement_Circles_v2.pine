@@ -1,0 +1,273 @@
+//@version=6
+indicator("Roi | OB BOS Inducement CIRCLES v2", shorttitle = "OB Circles v2", overlay = true,
+     max_bars_back = 1000, max_boxes_count = 100)
+
+// Source: https://www.youtube.com/shorts/XHBUNvN1pQQ
+// SHORT rule is based on the video. LONG is a mirrored extension.
+// Explicit implementation choices absent from the video:
+// 1. Major/minor pivots require the configured number of right-hand bars.
+// 2. OB = last opposite candle at/before the confirmed major leg origin.
+// 3. IDM = first still-unswept minor pivot inside the leg, outside the OB.
+// 4. A sweep must close BEFORE the OB retest candle.
+// 5. MARKET SIGNAL: later OB touch + directional rejection at candle close.
+//    This replaces the video's limit-at-edge entry; the entry rules differ.
+// 6. No future bars, lookahead, negative offsets, or backdated signals.
+// 7. Orange/cyan are reserved exclusively for confirmed entry circles.
+// This indicator neither reads broker positions nor places protective orders.
+// Each setup can emit one circle. The bot must deduplicate candle timestamps,
+// ignore historical circles at startup, check position/account, and place SL/TP.
+
+bool enableShort = input.bool(true, "Enable SHORT (video direction)", group = "Signals")
+bool enableLong = input.bool(true, "Enable LONG (mirrored extension)", group = "Signals")
+int majorLen = input.int(5, "Structure pivot: bars each side", minval = 2, maxval = 30, group = "Structure")
+int minorLen = input.int(1, "Inducement pivot: bars each side", minval = 1, maxval = 10, group = "Structure")
+int obSearch = input.int(10, "OB candle search before leg origin", minval = 1, maxval = 50, group = "Structure")
+int maxLeg = input.int(100, "Maximum bars from leg origin to BOS", minval = 5, maxval = 300, group = "Structure")
+int maxWait = input.int(100, "Setup lifetime after BOS (bars)", minval = 5, maxval = 500, group = "Structure")
+int sweepTicks = input.int(1, "Sweep distance beyond inducement (ticks)", minval = 1, group = "Confirmation")
+int stopTicks = input.int(1, "Stop buffer beyond OB (ticks)", minval = 1, group = "Confirmation")
+bool capStop = input.bool(false, "Enable maximum signal-to-stop distance", group = "Optional filters")
+float maxStop = input.float(10, "Maximum signal-to-stop distance (points)", minval = 0.25, step = 0.25, group = "Optional filters")
+float minRR = input.float(0, "Minimum reward/risk (0 = disabled)", minval = 0, step = 0.1, group = "Optional filters")
+bool showZones = input.bool(false, "Show neutral OB zones", group = "Display")
+bool showPanel = input.bool(true, "Show process panel", group = "Display")
+string panelCorner = input.string("Bottom right", "Panel position", options = ["Top right", "Top left", "Bottom right", "Bottom left"], group = "Display")
+string panelTimezone = input.string("Asia/Jerusalem", "Panel time zone", group = "Display")
+bool sendAlerts = input.bool(true, "Enable alert() messages", group = "Alerts")
+
+type Setup
+    int phase = 0
+    int born = na
+    int source = na
+    float top = na
+    float bottom = na
+    float idm = na
+    float extreme = na
+    float stop = na
+    float target = na
+    box zone = na
+    string reason = "Waiting for BOS"
+
+method beginSetup(Setup s, int side, int origin, int brokenBar, array<float> prices, array<int> bars) =>
+    bool started = false
+    bool shortSide = side == -1
+    bool eligibleLeg = not na(origin) and not na(brokenBar) and origin > brokenBar and bar_index - origin <= maxLeg
+    int offset = na
+    if eligibleLeg
+        for k = 0 to obSearch - 1
+            int n = bar_index - origin + k
+            bool oppositeCandle = shortSide ? close[n] > open[n] : close[n] < open[n]
+            if not na(close[n]) and oppositeCandle
+                offset := n
+                break
+    if not na(offset)
+        float candidateTop = high[offset]
+        float candidateBottom = low[offset]
+        bool separated = shortSide ? high < candidateBottom : low > candidateTop
+        if separated
+            s.phase := 1
+            s.born := bar_index
+            s.source := bar_index - offset
+            s.top := candidateTop
+            s.bottom := candidateBottom
+            s.idm := na
+            s.extreme := shortSide ? low : high
+            s.stop := shortSide ? s.top + stopTicks * syminfo.mintick : s.bottom - stopTicks * syminfo.mintick
+            s.target := na
+            s.reason := "BOS confirmed; need inducement pivot"
+            if array.size(prices) > 0
+                for j = 0 to array.size(prices) - 1
+                    float p = array.get(prices, j)
+                    int pBar = array.get(bars, j)
+                    bool insideLeg = shortSide ? p < s.bottom and p > s.extreme : p > s.top and p < s.extreme
+                    if pBar > s.source and pBar < bar_index and insideLeg
+                        s.idm := p
+                        s.phase := 2
+                        s.reason := "Need inducement sweep"
+                        break
+            if showZones
+                // Draw from detection time, never retroactively at source time.
+                s.zone := box.new(bar_index, s.top, bar_index + 1, s.bottom,
+                     border_color = color.gray, bgcolor = color.new(color.gray, 90))
+            started := true
+        else
+            s.reason := "BOS skipped: no clean OB separation"
+    else
+        s.reason := "BOS skipped: no eligible origin / OB candle"
+    started
+
+method advance(Setup s, int side, float newMinor) =>
+    bool signal = false
+    bool shortSide = side == -1
+    int initialPhase = s.phase
+    if initialPhase > 0
+        if not na(s.zone)
+            box.set_right(s.zone, bar_index)
+        bool expired = bar_index - s.born >= maxWait
+        bool invalid = shortSide ? high >= s.stop : low <= s.stop
+        bool touchedOB = shortSide ? high >= s.bottom : low <= s.top
+        if expired or invalid
+            s.phase := 0
+            s.reason := expired ? "Setup expired" : "Invalidated beyond OB stop"
+        else if initialPhase == 1 or initialPhase == 2
+            s.extreme := shortSide ? math.min(s.extreme, low) : math.max(s.extreme, high)
+            if initialPhase == 1 and not na(newMinor)
+                int pBar = bar_index - minorLen
+                bool insideLeg = shortSide ? newMinor < s.bottom and newMinor > s.extreme : newMinor > s.top and newMinor < s.extreme
+                if pBar > s.source and insideLeg
+                    s.idm := newMinor
+                    s.phase := 2
+                    s.reason := "Need inducement sweep"
+            bool swept = s.phase == 2 and (shortSide ? high >= s.idm + sweepTicks * syminfo.mintick : low <= s.idm - sweepTicks * syminfo.mintick)
+            if touchedOB
+                s.phase := 0
+                s.reason := "Skipped: OB touched before a separate confirmed sweep"
+            else if swept
+                s.phase := 3
+                s.target := s.extreme
+                s.reason := "Sweep closed; need later OB touch and rejection"
+        else if initialPhase == 3
+            bool targetGone = shortSide ? low <= s.target : high >= s.target
+            bool rejected = shortSide ? close < s.bottom and close < open : close > s.top and close > open
+            if targetGone
+                s.phase := 0
+                s.reason := "Target exhausted before a confirmed entry"
+            else if touchedOB and rejected
+                float risk = shortSide ? s.stop - close : close - s.stop
+                float reward = shortSide ? close - s.target : s.target - close
+                bool riskOK = risk > 0 and (not capStop or risk <= maxStop)
+                bool rewardOK = reward > 0 and risk > 0 and reward / risk >= minRR
+                signal := riskOK and rewardOK
+                s.phase := 0
+                s.reason := signal ? "Entry confirmed at candle close" : "Rejected by risk / reward filter"
+    signal
+
+float ph = ta.pivothigh(high, majorLen, majorLen)
+float pl = ta.pivotlow(low, majorLen, majorLen)
+float mh = ta.pivothigh(high, minorLen, minorLen)
+float ml = ta.pivotlow(low, minorLen, minorLen)
+var float structuralHigh = na
+var float structuralLow = na
+var int structuralHighBar = na
+var int structuralLowBar = na
+var int usedHighBar = na
+var int usedLowBar = na
+var array<float> minorHighPrices = array.new_float()
+var array<int> minorHighBars = array.new_int()
+var array<float> minorLowPrices = array.new_float()
+var array<int> minorLowBars = array.new_int()
+var Setup bearish = Setup.new()
+var Setup bullish = Setup.new()
+var string lastSide = "None"
+var int lastSignalTime = na
+var float lastStop = na
+var float lastTarget = na
+bool shortSignal = false
+bool longSignal = false
+
+if barstate.isconfirmed
+    if array.size(minorHighPrices) > 0
+        for j = array.size(minorHighPrices) - 1 to 0
+            if high > array.get(minorHighPrices, j) or bar_index - array.get(minorHighBars, j) > 600
+                array.remove(minorHighPrices, j)
+                array.remove(minorHighBars, j)
+    if array.size(minorLowPrices) > 0
+        for j = array.size(minorLowPrices) - 1 to 0
+            if low < array.get(minorLowPrices, j) or bar_index - array.get(minorLowBars, j) > 600
+                array.remove(minorLowPrices, j)
+                array.remove(minorLowBars, j)
+    if not na(mh)
+        array.push(minorHighPrices, mh)
+        array.push(minorHighBars, bar_index - minorLen)
+        if array.size(minorHighPrices) > 200
+            array.shift(minorHighPrices)
+            array.shift(minorHighBars)
+    if not na(ml)
+        array.push(minorLowPrices, ml)
+        array.push(minorLowBars, bar_index - minorLen)
+        if array.size(minorLowPrices) > 200
+            array.shift(minorLowPrices)
+            array.shift(minorLowBars)
+    if not na(ph)
+        structuralHigh := ph
+        structuralHighBar := bar_index - majorLen
+    if not na(pl)
+        structuralLow := pl
+        structuralLowBar := bar_index - majorLen
+
+    shortSignal := enableShort and bearish.advance(-1, mh)
+    longSignal := enableLong and bullish.advance(1, ml)
+
+    bool bearishBOS = not na(structuralLow) and close < structuralLow and close[1] >= structuralLow
+    bool bullishBOS = not na(structuralHigh) and close > structuralHigh and close[1] <= structuralHigh
+    if bearishBOS and (na(usedLowBar) or structuralLowBar != usedLowBar)
+        usedLowBar := structuralLowBar
+        if enableShort and bearish.phase == 0 and not shortSignal and not longSignal
+            bearish.beginSetup(-1, structuralHighBar, structuralLowBar, minorHighPrices, minorHighBars)
+    if bullishBOS and (na(usedHighBar) or structuralHighBar != usedHighBar)
+        usedHighBar := structuralHighBar
+        if enableLong and bullish.phase == 0 and not shortSignal and not longSignal
+            bullish.beginSetup(1, structuralLowBar, structuralHighBar, minorLowPrices, minorLowBars)
+
+    if shortSignal or longSignal
+        lastSide := shortSignal ? "SHORT" : "LONG"
+        lastSignalTime := time_close
+        lastStop := shortSignal ? bearish.stop : bullish.stop
+        lastTarget := shortSignal ? bearish.target : bullish.target
+        string signalID = syminfo.tickerid + "|" + timeframe.period + "|" + str.tostring(time) + "|" + lastSide
+        if sendAlerts
+            string payload = '{"event":"entry_signal","signal_id":"' + signalID + '","side":"' + lastSide + '","ticker":"' + syminfo.tickerid + '","interval":"' + timeframe.period + '","bar_open_ms":' + str.tostring(time) + ',"bar_close_ms":' + str.tostring(time_close) + ',"reference_price":' + str.tostring(close, format.mintick) + ',"stop":' + str.tostring(lastStop, format.mintick) + ',"target":' + str.tostring(lastTarget, format.mintick) + '}'
+            alert(payload, alert.freq_once_per_bar_close)
+
+// Fixed geometry/colors. No other element uses these two signal colors.
+// Circle above = SHORT; circle below = LONG. Offset is zero.
+plotshape(shortSignal, title = "SHORT orange circle", style = shape.circle,
+     location = location.abovebar, color = #FF9800, size = size.normal, offset = 0)
+plotshape(longSignal, title = "LONG cyan circle", style = shape.circle,
+     location = location.belowbar, color = #00E5FF, size = size.normal, offset = 0)
+
+// Data-window outputs are not colored on the chart.
+plot(shortSignal or longSignal ? lastStop : na, "Signal stop", display = display.data_window)
+plot(shortSignal or longSignal ? lastTarget : na, "Signal target", display = display.data_window)
+plot(shortSignal ? -1 : longSignal ? 1 : 0, "Signal direction", display = display.data_window)
+plot(ta.cum(shortSignal ? 1.0 : 0.0), "Short signals in loaded history", display = display.data_window)
+plot(ta.cum(longSignal ? 1.0 : 0.0), "Long signals in loaded history", display = display.data_window)
+alertcondition(shortSignal, "SHORT circle - confirmed close", "SHORT | {{ticker}} | {{interval}} | bar {{time}} | reference {{close}}")
+alertcondition(longSignal, "LONG circle - confirmed close", "LONG | {{ticker}} | {{interval}} | bar {{time}} | reference {{close}}")
+
+// Display only: stages are setup milestones, NOT a three-candle entry delay.
+// READY refers only to the latest closed candle. It does not persist as a new
+// entry instruction on later candles. Historical last signal is labeled separately.
+// All panel colors are neutral so the bot's orange/cyan detector ignores it.
+processStage(Setup s, bool ready, bool enabled) =>
+    not enabled ? "OFF" : ready ? "4 / 4" : str.tostring(s.phase) + " / 4"
+
+processNext(Setup s, bool ready, bool enabled, string side) =>
+    not enabled ? "Disabled" : ready ? side + " READY" : s.phase == 0 ? "BOS close" : s.phase == 1 ? "IDM pivot" : s.phase == 2 ? "Liquidity sweep" : "OB retest + rejection"
+
+string panelPosition = panelCorner == "Top left" ? position.top_left : panelCorner == "Bottom right" ? position.bottom_right : panelCorner == "Bottom left" ? position.bottom_left : position.top_right
+var table panel = table.new(panelPosition, 3, 5, bgcolor = color.new(color.black, 12), border_color = color.new(color.gray, 65), border_width = 1)
+if barstate.isfirst
+    table.merge_cells(panel, 1, 4, 2, 4)
+if barstate.islast and showPanel
+    int latestClosedTime = barstate.isconfirmed ? time_close : time_close[1]
+    bool currentShort = enableShort and lastSide == "SHORT" and not na(lastSignalTime) and lastSignalTime == latestClosedTime
+    bool currentLong = enableLong and lastSide == "LONG" and not na(lastSignalTime) and lastSignalTime == latestClosedTime
+    color headerBg = color.rgb(42, 44, 50)
+    color plainBg = color.rgb(25, 27, 32)
+    color readyBg = color.rgb(65, 67, 74)
+    table.cell(panel, 0, 0, "OB PROCESS", text_color = color.white, bgcolor = headerBg, text_size = size.small)
+    table.cell(panel, 1, 0, "SHORT", text_color = color.white, bgcolor = headerBg, text_size = size.small)
+    table.cell(panel, 2, 0, "LONG", text_color = color.white, bgcolor = headerBg, text_size = size.small)
+    table.cell(panel, 0, 1, "Stage", text_color = color.silver, text_size = size.small)
+    table.cell(panel, 1, 1, processStage(bearish, currentShort, enableShort), text_color = color.white, text_size = size.small)
+    table.cell(panel, 2, 1, processStage(bullish, currentLong, enableLong), text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 2, "Waiting for", text_color = color.silver, text_size = size.small)
+    table.cell(panel, 1, 2, processNext(bearish, currentShort, enableShort, "SHORT"), text_color = color.white, bgcolor = currentShort ? readyBg : plainBg, text_size = size.small, tooltip = bearish.reason)
+    table.cell(panel, 2, 2, processNext(bullish, currentLong, enableLong, "LONG"), text_color = color.white, bgcolor = currentLong ? readyBg : plainBg, text_size = size.small, tooltip = bullish.reason)
+    table.cell(panel, 0, 3, "Bars since BOS", text_color = color.silver, text_size = size.small)
+    table.cell(panel, 1, 3, enableShort and bearish.phase > 0 ? str.tostring(bar_index - bearish.born) + " / " + str.tostring(maxWait) : "-", text_color = color.white, text_size = size.small)
+    table.cell(panel, 2, 3, enableLong and bullish.phase > 0 ? str.tostring(bar_index - bullish.born) + " / " + str.tostring(maxWait) : "-", text_color = color.white, text_size = size.small)
+    table.cell(panel, 0, 4, "Last signal", text_color = color.silver, text_size = size.small)
+    string lastSignalText = na(lastSignalTime) ? "None" : lastSide + "  " + str.format_time(lastSignalTime, "HH:mm:ss", panelTimezone)
+    table.cell(panel, 1, 4, lastSignalText, text_color = color.white, text_size = size.small, tooltip = "Historical signal time | " + panelTimezone + " | not a new entry")

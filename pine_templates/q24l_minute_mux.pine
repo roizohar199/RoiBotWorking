@@ -1,0 +1,30 @@
+// Append after the native Q24L Paper transport and minute_mux_block.pine.
+bool q24lMuxEnabled = input.bool(false, "Show combined minute bot panel", group="Paper research")
+var table q24lMuxPanel = q24lMuxEnabled ? roiMuxNew() : na
+var array<int> q24lMuxBytes = array.new_int(52, 0)
+
+if q24lMuxEnabled and paperFrame
+    array<int> q24lMuxWords = array.from(paperSchema, paperEpoch, paperHeartbeat, paperBarClose,
+         paperSide, paperExpiry, paperPrice, paperCap, paperLimit, paperTarget, paperStop,
+         paperSessionCutoff, paperCheck)
+    q24lMuxBytes := array.new_int(52, 0)
+    for q24lMuxWord = 0 to 12
+        int q24lMuxRemaining = array.get(q24lMuxWords, q24lMuxWord)
+        for q24lMuxByte = 3 to 0
+            array.set(q24lMuxBytes, q24lMuxWord * 4 + q24lMuxByte, q24lMuxRemaining % 256)
+            q24lMuxRemaining := int(math.floor(q24lMuxRemaining / 256))
+
+if q24lMuxEnabled and barstate.islast
+    int q24lMuxContract = 0
+    if botChartSupported and paperTickerSupported
+        if q24lSymbol == "CME_MINI:NQ1!"
+            q24lMuxContract := 1
+        else if q24lMnqInstrument
+            int q24lMuxYear = int(str.tonumber(str.substring(syminfo.ticker, 4, 8)))
+            int q24lMuxQuarter = str.pos("HMUZ", str.substring(syminfo.ticker, 3, 4))
+            q24lMuxContract := 8192 + (q24lMuxYear - 2000) * 4 + q24lMuxQuarter
+    // The first two bytes are the optical contract code. Leave the native
+    // schema at the end of this word and the native checksum intact.
+    array.set(q24lMuxBytes, 0, int(math.floor(q24lMuxContract / 256)))
+    array.set(q24lMuxBytes, 1, q24lMuxContract % 256)
+    roiMuxPaint(q24lMuxPanel, q24lMuxBytes, 3)
